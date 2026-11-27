@@ -1,0 +1,283 @@
+'use strict';
+
+var { describe, it } = require('node:test');
+var assert = require('node:assert/strict');
+var harness = require('./helpers/e2eHarness');
+
+describe('Tier 5 — Adversarial Coverage Hardening', function () {
+
+    it('T5.1 resists XSS/HTML injection across page titles, categories, PetScan items, logs, and helper panels', async function () {
+        var xssBadTitle = '<img src=x onerror="window.__xssTitle=1">भारत परीक्षण';
+        var validTitle = 'XSS परीक्षण लेख';
+        var xssCat = 'श्रेणी:<script>window.__xssCat=1</script>परीक्षण श्रेणी';
+        var xssForeign = 'Category:<svg onload="window.__xssForeign=1">Missing XSS';
+
+        var fixtures = harness.createRealisticHindiFixtures();
+        fixtures.hiPages[validTitle] = {
+            pageid: 901,
+            ns: 0,
+            title: validTitle,
+            timestamp: '2026-11-27T10:00:00Z',
+            wikitext: 'परीक्षण पाठ\n[[श्रेणी:गलत श्रेणी]]\n[[श्रेणी:गलत श्रेणी]]',
+            categories: ['श्रेणी:गलत श्रेणी'],
+            qid: 'Q9901'
+        };
+        fixtures.hiPages[xssCat] = {
+            pageid: 902,
+            ns: 14,
+            title: xssCat,
+            categories: [],
+            hidden: false
+        };
+        fixtures.hiPages['श्रेणी:गलत श्रेणी'] = {
+            pageid: 903,
+            ns: 14,
+            title: 'श्रेणी:गलत श्रेणी',
+            missing: true
+        };
+        fixtures.wikidataEntities['Q9901'] = {
+            id: 'Q9901',
+            sitelinks: {
+                hiwiki: { title: validTitle },
+                enwiki: { title: 'XSS Test Article' }
+            }
+        };
+        fixtures.foreignPages.enwiki['XSS Test Article'] = {
+            title: 'XSS Test Article',
+            categories: ['Category:XSS Cat', xssForeign]
+        };
+        fixtures.wikidataEntities['Q9902'] = {
+            id: 'Q9902',
+            sitelinks: {
+                enwiki: { title: 'Category:XSS Cat' },
+                hiwiki: { title: xssCat }
+            }
+        };
+
+        var env = harness.createCatSyncEnvironment({ fixtures: fixtures });
+        try {
+            await env.loadAndMountApp();
+            var $ = env.$;
+
+            $('#catsync-auto-prefilter').prop('checked', false);
+            $('#catsync-blacklist-add-input').val('<script>window.__xssChip=1</script>');
+            $('#catsync-blacklist-add-btn').trigger('click');
+
+            // Include both an invalid XSS title (logged as invalid) and a valid article with XSS categories
+            $('#catsync-input').val(xssBadTitle + '\n' + validTitle);
+            $('#catsync-start').trigger('click');
+
+            await env.waitForCondition(function () {
+                return $('#catsync-review-panel').css('display') !== 'none';
+            });
+
+            // Verify zero executable HTML tags injected anywhere inside interactive panels
+            assert.equal($('#catsync-log img, #catsync-log script, #catsync-log svg').length, 0);
+            assert.equal($('#catsync-review-panel img, #catsync-review-panel script, #catsync-review-panel svg').length, 0);
+            assert.equal($('#catsync-addcat-list img, #catsync-addcat-list script, #catsync-addcat-list svg').length, 0);
+            assert.equal($('#catsync-health-list img, #catsync-health-list script').length, 0);
+            assert.equal($('#catsync-blacklist-chips script').length, 0);
+            assert.equal(env.window.__xssTitle, undefined);
+            assert.equal(env.window.__xssCat, undefined);
+            assert.equal(env.window.__xssForeign, undefined);
+            assert.equal(env.window.__xssChip, undefined);
+
+            $('#catsync-review-skip').trigger('click');
+            await env.waitForCondition(function () {
+                return $('#catsync-start').prop('disabled') === false && Number($('#stat-done').text()) === 2;
+            });
+        } finally {
+            env.cleanup();
+        }
+    });
+
+    it('T5.2 handles mutual cycle and diamond DAG in WP:SUBCAT without annihilating all candidates or infinite looping', async function () {
+        var env = harness.createCatSyncEnvironment();
+        try {
+            var app = await env.loadAndMountApp();
+            var cf = app.core.categoryFilter;
+
+            // Mutual cycle between two candidates: A -> [B] and B -> [A]
+            var cycleRes = cf.filterSubcatRedundancy(
+                ['श्रेणी:चक्र क', 'श्रेणी:चक्र ख'],
+                [],
+                {
+                    'श्रेणी:चक्र क': ['श्रेणी:चक्र ख'],
+                    'श्रेणी:चक्र ख': ['श्रेणी:चक्र क']
+                }
+            );
+            assert.equal(Array.from(cycleRes.kept).length, 1, 'Mutual cycle must keep surviving candidate rather than dropping both');
+
+            // Diamond DAG: Child -> [Mid1, Mid2], Mid1 -> [Root], Mid2 -> [Root]
+            var diamondRes = cf.filterSubcatRedundancy(
+                ['श्रेणी:मूल', 'श्रेणी:उपशाखा'],
+                [],
+                {
+                    'श्रेणी:उपशाखा': ['श्रेणी:मध्य १', 'श्रेणी:मध्य २'],
+                    'श्रेणी:मध्य १': ['श्रेणी:मूल'],
+                    'श्रेणी:मध्य २': ['श्रेणी:मूल']
+                }
+            );
+            assert.deepEqual(Array.from(diamondRes.kept), ['श्रेणी:उपशाखा']);
+            assert.equal(diamondRes.redundant[0].title, 'श्रेणी:मूल');
+        } finally {
+            env.cleanup();
+        }
+    });
+
+    it('T5.3 blocks BLP contradictions using Devanagari numerals (१९४८ में निधन) as well as ASCII digits', async function () {
+        var env = harness.createCatSyncEnvironment();
+        try {
+            var app = await env.loadAndMountApp();
+            var cf = app.core.categoryFilter;
+            var ha = app.core.healthAudit;
+
+            var blp = cf.checkBlpConflict(['श्रेणी:जीवित लोग', 'श्रेणी:भारतीय लेखक'], ['श्रेणी:१९४८ में निधन']);
+            assert.equal(blp.hasConflict, true);
+            assert.deepEqual(Array.from(blp.safeCandidates), ['श्रेणी:भारतीय लेखक']);
+            assert.equal(blp.blocked[0].title, 'श्रेणी:जीवित लोग');
+
+            var audit = ha.auditPageCategories({
+                wikitext: 'लेख।\n[[श्रेणी:जीवित लोग]]\n[[श्रेणी:१९४८ में निधन]]',
+                categoryMetaMap: {},
+                parentMap: {}
+            });
+            assert.ok(audit.issues.some(function (i) { return i.type === 'blp_conflict'; }));
+        } finally {
+            env.cleanup();
+        }
+    });
+
+    it('T5.4 recovers gracefully from corrupt localStorage, corrupt CatSync-ignore.json, and malformed PetScan/SPARQL payloads', async function () {
+        var badStorage = harness.createSharedStorage({
+            catsync_session_v6: '{corrupt_json_payload',
+            catsync_blacklist_v6: '{"not": "an_array"}'
+        });
+        var fixtures = harness.createRealisticHindiFixtures();
+        fixtures.hiPages['सदस्य:विक्रम_प्रताप/CatSync-ignore.json'] = {
+            pageid: 950,
+            ns: 2,
+            title: 'सदस्य:विक्रम_प्रताप/CatSync-ignore.json',
+            wikitext: '{invalid json on wiki!!!',
+            categories: []
+        };
+
+        var env = harness.createCatSyncEnvironment({
+            fixtures: fixtures,
+            storageBacking: badStorage,
+            fetchRoutes: {
+                'petscan.wmcloud.org': { body: '{malformed petscan', status: 200 }
+            }
+        });
+
+        try {
+            await env.loadAndMountApp();
+            var $ = env.$;
+
+            assert.equal($('#catsync-session-banner').css('display'), 'none');
+            assert.equal($('#catsync-blacklist-input').val(), '');
+
+            // Corrupt on-wiki JSON config should not throw unhandled error
+            $('#catsync-blacklist-load-wiki').trigger('click');
+            await env.waitForCondition(function () {
+                return env.notifications.length >= 1;
+            });
+
+            // Malformed PetScan response must re-enable #catsync-fetch-btn via finally
+            $('#catsync-source-type').val('petscan').trigger('change');
+            $('#catsync-source-input').val('https://petscan.wmcloud.org/?psid=bad');
+            $('#catsync-fetch-btn').trigger('click');
+            await env.waitForCondition(function () {
+                return $('#catsync-fetch-btn').prop('disabled') === false &&
+                    env.notifications.some(function (n) { return n.opts && n.opts.type === 'error'; });
+            });
+            assert.equal($('#catsync-fetch-btn').text(), 'सूची में जोड़ें');
+        } finally {
+            env.cleanup();
+        }
+    });
+
+    it('T5.5 ignores inline [[:श्रेणी:...]] links and commented/nowiki categories, and escapes Wikitext/CSV special characters', async function () {
+        var env = harness.createCatSyncEnvironment();
+        try {
+            var app = await env.loadAndMountApp();
+            var wt = app.core.wikitext;
+            var exp = app.core.exporters;
+
+            var sample = [
+                'लेख में [[:श्रेणी:भारत|भारत श्रेणी]] का उल्लेख है।',
+                '<!-- [[श्रेणी:भारत]] -->',
+                '<nowiki>[[श्रेणी:भारत]]</nowiki>',
+                '',
+                '{{भारत-आधार}}'
+            ].join('\n');
+
+            assert.equal(wt.extractExistingCategories(sample).length, 0);
+            var ins = wt.insertCategoriesMosOrder(sample, ['श्रेणी:भारत'], { ns: 0 });
+            assert.deepEqual(Array.from(ins.added), ['श्रेणी:भारत']);
+            assert.ok(ins.wikitext.indexOf('[[श्रेणी:भारत]]\n\n{{भारत-आधार}}') !== -1);
+            assert.ok(ins.wikitext.indexOf('<!-- [[श्रेणी:भारत]] -->') !== -1);
+
+            var adversarialResults = [{
+                title: 'शीर्षक | पाइप, "उद्धरण"\nनई पंक्ति',
+                status: 'skipped',
+                skipReason: 'त्रुटि "विशेष", | पाइप',
+                proposedCategories: [{ title: 'श्रेणी:क, ख', sourceWiki: 'अंग्रेजी', selected: true }],
+                missingInHindi: ['Category:"Test", | Pipe']
+            }];
+
+            var wikiTable = exp.exportAsWikitextTable(adversarialResults, {});
+            assert.ok(wikiTable.indexOf('{{!}}') !== -1, 'Pipe inside table cell must be escaped to {{!}}');
+
+            var csv = exp.exportAsCsv(adversarialResults, {}, { bom: false });
+            assert.ok(csv.indexOf('"शीर्षक | पाइप, ""उद्धरण""\nनई पंक्ति"') !== -1, 'CSV must follow RFC-4180 quoting');
+        } finally {
+            env.cleanup();
+        }
+    });
+
+    it('T5.6 prevents duplicate runs on double-click and isolates mid-batch editconflict without halting remaining pages', async function () {
+        var fixtures = harness.createRealisticHindiFixtures();
+        fixtures.transientErrors = [
+            { site: 'hiwiki', action: 'edit', code: 'editconflict', message: 'Edit conflict' }
+        ];
+        var env = harness.createCatSyncEnvironment({ fixtures: fixtures });
+        try {
+            await env.loadAndMountApp();
+            var $ = env.$;
+
+            $('#catsync-auto-prefilter').prop('checked', false);
+            $('#catsync-delay').val('1');
+            $('#catsync-input').val('भारत\n2024 ग्रीष्मकालीन पैरालिंपिक');
+
+            // Double-click start rapidly
+            $('#catsync-start').trigger('click');
+            $('#catsync-start').trigger('click');
+
+            // Page 1: भारत -> Save (hits mocked editconflict)
+            await env.waitForCondition(function () {
+                return $('#catsync-review-panel').css('display') !== 'none' &&
+                    $('#catsync-review-title').text().indexOf('भारत') !== -1;
+            });
+            $('#catsync-review-save').trigger('click');
+
+            // Page 2: 2024 ग्रीष्मकालीन पैरालिंपिक -> must still open cleanly and save!
+            await env.waitForCondition(function () {
+                return $('#catsync-review-panel').css('display') !== 'none' &&
+                    $('#catsync-review-title').text().indexOf('2024') !== -1;
+            });
+            $('#catsync-review-save').trigger('click');
+
+            await env.waitForCondition(function () {
+                return $('#catsync-start').prop('disabled') === false && Number($('#stat-done').text()) === 2;
+            });
+
+            assert.equal(env.edits.length, 1, 'Only second page succeeds after first editconflict');
+            assert.equal(env.edits[0].title, '2024 ग्रीष्मकालीन पैरालिंपिक');
+            assert.equal($('#stat-skipped').text(), '1');
+            assert.equal($('#stat-edited').text(), '1');
+        } finally {
+            env.cleanup();
+        }
+    });
+});
