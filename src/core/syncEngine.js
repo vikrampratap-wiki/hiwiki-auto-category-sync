@@ -109,6 +109,140 @@ function createSyncEngine(deps) {
         };
     }
 
+    function readWdEntityFromCache(wdCache, qid, siteFilter) {
+        if (!wdCache || !qid) {
+            return { hit: false, entity: null };
+        }
+        var mapOrObj = wdCache;
+        if (wdCache.map && typeof wdCache.siteFilter === 'string') {
+            if (wdCache.siteFilter !== siteFilter) {
+                return { hit: false, entity: null };
+            }
+            mapOrObj = wdCache.map;
+        }
+        if (mapOrObj instanceof Map) {
+            return mapOrObj.has(qid) ? { hit: true, entity: mapOrObj.get(qid) } : { hit: false, entity: null };
+        }
+        if (Object.prototype.hasOwnProperty.call(mapOrObj, qid)) {
+            return { hit: true, entity: mapOrObj[qid] };
+        }
+        return { hit: false, entity: null };
+    }
+
+    function writeWdEntityToCache(wdCache, qid, entity) {
+        if (!wdCache || !qid) {
+            return;
+        }
+        var mapOrObj = wdCache.map || wdCache;
+        if (mapOrObj instanceof Map) {
+            mapOrObj.set(qid, entity);
+        } else {
+            mapOrObj[qid] = entity;
+        }
+    }
+
+    async function fetchWikiCategoriesAndMappings(srcWiki, categoryCache) {
+        var fCats = await apiClient.fetchForeignCategories(srcWiki, srcWiki.title);
+        if (!fCats || fCats.length === 0) {
+            return { srcWiki: srcWiki, fCats: [], mappings: {} };
+        }
+        var mappings = await apiClient.fetchWikidataCategoryMappings(srcWiki.site, fCats, categoryCache);
+        return { srcWiki: srcWiki, fCats: fCats, mappings: mappings };
+    }
+
+    function collectWikiCandidateInfo(srcWiki, fCats, mappings, existingSet, missingSeen) {
+        var ns14Candidates = [];
+        var sourceCatByHi = Object.create(null);
+        var localRejected = [];
+        var localMissing = [];
+
+        for (var fc = 0; fc < fCats.length; fc++) {
+            var fCat = fCats[fc];
+            var mapping = mappings[fCat];
+            if (!mapping || !mapping.hiTitle) {
+                if (srcWiki.site === 'enwiki' && !Object.prototype.hasOwnProperty.call(missingSeen, fCat)) {
+                    missingSeen[fCat] = true;
+                    var suggestion = categoryFilter.suggestHindiCategory(fCat, Array.from(existingSet));
+                    localMissing.push({
+                        foreignTitle: fCat,
+                        sourceWiki: srcWiki.site,
+                        suggestedHiTitle: suggestion.suggestedTitle,
+                        suggestedParents: suggestion.parents
+                    });
+                }
+                continue;
+            }
+
+            if (!mapping.isNs14) {
+                localRejected.push({
+                    title: mapping.hiTitle,
+                    code: 'not_ns14',
+                    reason: 'विकीडेटा sitelink नामस्थान 14 (श्रेणी:) नहीं है'
+                });
+                continue;
+            }
+
+            var normHi = categoryFilter.normalizeCategoryTitle(mapping.hiTitle);
+            if (normHi && ns14Candidates.indexOf(normHi) === -1) {
+                ns14Candidates.push(normHi);
+            }
+            if (normHi && !sourceCatByHi[normHi]) {
+                sourceCatByHi[normHi] = fCat;
+            }
+        }
+
+        return {
+            ns14Candidates: ns14Candidates,
+            sourceCatByHi: sourceCatByHi,
+            rejected: localRejected,
+            missing: localMissing
+        };
+    }
+
+    async function ensureCandidateMetadataLoaded(ns14List, combinedMetaMap, combinedParentMap) {
+        if (!Array.isArray(ns14List) || ns14List.length === 0) {
+            return;
+        }
+        var missingMeta = [];
+        var seenMeta = Object.create(null);
+        for (var i = 0; i < ns14List.length; i++) {
+            var cand = ns14List[i];
+            if (cand && !Object.prototype.hasOwnProperty.call(combinedMetaMap, cand) && !Object.prototype.hasOwnProperty.call(seenMeta, cand)) {
+                seenMeta[cand] = true;
+                missingMeta.push(cand);
+            }
+        }
+        if (missingMeta.length > 0) {
+            var fetchedMap = await apiClient.fetchCategoryMetadataBatch(missingMeta);
+            var redirectTargetsToFetch = [];
+            var candKeys = Object.keys(fetchedMap);
+            for (var ck = 0; ck < candKeys.length; ck++) {
+                var cm = fetchedMap[candKeys[ck]];
+                if (
+                    cm &&
+                    cm.redirectTarget &&
+                    !Object.prototype.hasOwnProperty.call(fetchedMap, cm.redirectTarget) &&
+                    !Object.prototype.hasOwnProperty.call(combinedMetaMap, cm.redirectTarget) &&
+                    redirectTargetsToFetch.indexOf(cm.redirectTarget) === -1
+                ) {
+                    redirectTargetsToFetch.push(cm.redirectTarget);
+                }
+            }
+            if (redirectTargetsToFetch.length > 0) {
+                var redirMetaMap = await apiClient.fetchCategoryMetadataBatch(redirectTargetsToFetch);
+                Object.assign(fetchedMap, redirMetaMap);
+            }
+            Object.assign(combinedMetaMap, fetchedMap);
+            var allMetaKeys = Object.keys(fetchedMap);
+            for (var mk = 0; mk < allMetaKeys.length; mk++) {
+                var mEntry = fetchedMap[allMetaKeys[mk]];
+                if (mEntry && Array.isArray(mEntry.parents)) {
+                    combinedParentMap[mEntry.canonicalTitle || allMetaKeys[mk]] = mEntry.parents.slice();
+                }
+            }
+        }
+    }
+
     async function analyzePage(hiTitle, runOpts) {
         var opts = runOpts || {};
         var cleanTitle = wikitextMod.normalizePageTitle(hiTitle) || String(hiTitle || '').trim();
@@ -154,9 +288,27 @@ function createSyncEngine(deps) {
             ? pageData.categories.map(categoryFilter.normalizeCategoryTitle)
             : wikitextMod.extractExistingCategories(pageData.wikitext).map(function (c) { return c.title; });
 
-        var existingMetaMap = existingCategories.length > 0
-            ? await apiClient.fetchCategoryMetadataBatch(existingCategories)
-            : {};
+        var siteFilter = activeWikis.map(function (w) { return w.site; }).join('|');
+        var needsWikidata = Boolean(guards.allowBot && !guards.isRedirect && !guards.isDisambiguation && pageData.qid);
+        var cachedWd = needsWikidata
+            ? readWdEntityFromCache(opts.wdEntityCache, pageData.qid, siteFilter)
+            : { hit: true, entity: null };
+
+        var existingMetaPromise = existingCategories.length > 0
+            ? apiClient.fetchCategoryMetadataBatch(existingCategories)
+            : Promise.resolve({});
+        var wdEntityPromise = (needsWikidata && !cachedWd.hit)
+            ? apiClient.fetchWikidataEntitiesByQids([pageData.qid], siteFilter)
+            : Promise.resolve(null);
+
+        var parallelPair = await Promise.all([existingMetaPromise, wdEntityPromise]);
+        var existingMetaMap = parallelPair[0] || {};
+        var ent = cachedWd.hit
+            ? cachedWd.entity
+            : ((parallelPair[1] && parallelPair[1][pageData.qid]) || null);
+        if (needsWikidata && !cachedWd.hit && opts.wdEntityCache) {
+            writeWdEntityToCache(opts.wdEntityCache, pageData.qid, ent);
+        }
 
         var combinedMetaMap = Object.assign(Object.create(null), existingMetaMap);
         var combinedParentMap = Object.create(null);
@@ -255,9 +407,6 @@ function createSyncEngine(deps) {
             };
         }
 
-        var siteFilter = activeWikis.map(function (w) { return w.site; }).join('|');
-        var entitiesMap = await apiClient.fetchWikidataEntitiesByQids([pageData.qid], siteFilter);
-        var ent = entitiesMap[pageData.qid] || null;
         var resolvedQid = (ent && ent.id) ? ent.id : pageData.qid;
         var sitelinks = (ent && ent.sitelinks) ? ent.sitelinks : {};
 
@@ -309,82 +458,18 @@ function createSyncEngine(deps) {
         var warnings = [];
         var usedWikiNames = [];
 
-        for (var sIdx = 0; sIdx < availableWikis.length; sIdx++) {
-            var srcWiki = availableWikis[sIdx];
-            var fCats = await apiClient.fetchForeignCategories(srcWiki, srcWiki.title);
-            if (!fCats || fCats.length === 0) {
-                continue;
+        function applyWikiCandidateStage(srcWiki, info) {
+            for (var lm = 0; lm < info.missing.length; lm++) {
+                missingInHindi.push(info.missing[lm]);
             }
-
-            var mappings = await apiClient.fetchWikidataCategoryMappings(srcWiki.site, fCats);
-            var ns14Candidates = [];
-            var sourceCatByHi = Object.create(null);
-
-            for (var fc = 0; fc < fCats.length; fc++) {
-                var fCat = fCats[fc];
-                var mapping = mappings[fCat];
-                if (!mapping || !mapping.hiTitle) {
-                    if (srcWiki.site === 'enwiki' && !Object.prototype.hasOwnProperty.call(missingSeen, fCat)) {
-                        missingSeen[fCat] = true;
-                        var suggestion = categoryFilter.suggestHindiCategory(fCat, Array.from(existingSet));
-                        missingInHindi.push({
-                            foreignTitle: fCat,
-                            sourceWiki: srcWiki.site,
-                            suggestedHiTitle: suggestion.suggestedTitle,
-                            suggestedParents: suggestion.parents
-                        });
-                    }
-                    continue;
-                }
-
-                if (!mapping.isNs14) {
-                    rejectedCategories.push({
-                        title: mapping.hiTitle,
-                        code: 'not_ns14',
-                        reason: 'विकीडेटा sitelink नामस्थान 14 (श्रेणी:) नहीं है'
-                    });
-                    continue;
-                }
-
-                var normHi = categoryFilter.normalizeCategoryTitle(mapping.hiTitle);
-                if (ns14Candidates.indexOf(normHi) === -1) {
-                    ns14Candidates.push(normHi);
-                }
-                if (!sourceCatByHi[normHi]) {
-                    sourceCatByHi[normHi] = fCat;
-                }
+            for (var lr = 0; lr < info.rejected.length; lr++) {
+                rejectedCategories.push(info.rejected[lr]);
             }
 
             var addedFromThisWiki = 0;
-
-            if (ns14Candidates.length > 0) {
-                var candMetaMap = await apiClient.fetchCategoryMetadataBatch(ns14Candidates);
-
-                // Fetch metadata for any redirect targets so hidden/missing/parents on target are known
-                var redirectTargetsToFetch = [];
-                var candKeys = Object.keys(candMetaMap);
-                for (var ck = 0; ck < candKeys.length; ck++) {
-                    var cm = candMetaMap[candKeys[ck]];
-                    if (cm && cm.redirectTarget && !Object.prototype.hasOwnProperty.call(candMetaMap, cm.redirectTarget)) {
-                        redirectTargetsToFetch.push(cm.redirectTarget);
-                    }
-                }
-                if (redirectTargetsToFetch.length > 0) {
-                    var redirMetaMap = await apiClient.fetchCategoryMetadataBatch(redirectTargetsToFetch);
-                    Object.assign(candMetaMap, redirMetaMap);
-                }
-
-                Object.assign(combinedMetaMap, candMetaMap);
-                var allMetaKeys = Object.keys(candMetaMap);
-                for (var mk = 0; mk < allMetaKeys.length; mk++) {
-                    var mEntry = candMetaMap[allMetaKeys[mk]];
-                    if (mEntry && Array.isArray(mEntry.parents)) {
-                        combinedParentMap[mEntry.canonicalTitle || allMetaKeys[mk]] = mEntry.parents.slice();
-                    }
-                }
-
+            if (info.ns14Candidates.length > 0) {
                 var filterRes = categoryFilter.filterCandidateCategories({
-                    candidateTitles: ns14Candidates,
+                    candidateTitles: info.ns14Candidates,
                     existingCats: Array.from(existingSet),
                     categoryMetaMap: combinedMetaMap,
                     parentMap: combinedParentMap,
@@ -409,7 +494,7 @@ function createSyncEngine(deps) {
                             title: accTitle,
                             sourceWiki: srcWiki.name,
                             sourceSite: srcWiki.site,
-                            sourceCat: sourceCatByHi[accTitle] || '',
+                            sourceCat: info.sourceCatByHi[accTitle] || '',
                             selected: true
                         });
                         addedFromThisWiki++;
@@ -420,11 +505,87 @@ function createSyncEngine(deps) {
             if (addedFromThisWiki > 0) {
                 usedWikiNames.push(srcWiki.name);
             }
+            return addedFromThisWiki;
+        }
 
-            // BUG-10 FIX: In fallback mode, ONLY stop when addedFromThisWiki > 0.
-            // Do NOT stop merely because matchedSourceCats.size > 0!
-            if (wikiMode === 'fallback' && addedFromThisWiki > 0) {
-                break;
+        var catCache = opts.categoryCache || null;
+        if (wikiMode === 'fallback') {
+            var primaryRes = await fetchWikiCategoriesAndMappings(availableWikis[0], catCache);
+            var primaryAdded = 0;
+            if (primaryRes.fCats.length > 0) {
+                var primaryInfo = collectWikiCandidateInfo(
+                    primaryRes.srcWiki,
+                    primaryRes.fCats,
+                    primaryRes.mappings,
+                    existingSet,
+                    missingSeen
+                );
+                await ensureCandidateMetadataLoaded(primaryInfo.ns14Candidates, combinedMetaMap, combinedParentMap);
+                primaryAdded = applyWikiCandidateStage(primaryRes.srcWiki, primaryInfo);
+            }
+
+            // BUG-10 FIX: Continue past first wiki when addedFromThisWiki === 0, prefetching fallbacks in parallel
+            if (primaryAdded === 0 && availableWikis.length > 1) {
+                var fallbackStages = await Promise.all(
+                    availableWikis.slice(1).map(function (sw) {
+                        return fetchWikiCategoriesAndMappings(sw, catCache);
+                    })
+                );
+                var fallbackInfos = [];
+                var allFallbackNs14 = [];
+                for (var fs = 0; fs < fallbackStages.length; fs++) {
+                    var fStage = fallbackStages[fs];
+                    if (!fStage.fCats || fStage.fCats.length === 0) {
+                        continue;
+                    }
+                    var fInfo = collectWikiCandidateInfo(
+                        fStage.srcWiki,
+                        fStage.fCats,
+                        fStage.mappings,
+                        existingSet,
+                        missingSeen
+                    );
+                    fallbackInfos.push({ srcWiki: fStage.srcWiki, info: fInfo });
+                    for (var fci = 0; fci < fInfo.ns14Candidates.length; fci++) {
+                        allFallbackNs14.push(fInfo.ns14Candidates[fci]);
+                    }
+                }
+                await ensureCandidateMetadataLoaded(allFallbackNs14, combinedMetaMap, combinedParentMap);
+                for (var fi = 0; fi < fallbackInfos.length; fi++) {
+                    var addedCount = applyWikiCandidateStage(fallbackInfos[fi].srcWiki, fallbackInfos[fi].info);
+                    if (addedCount > 0) {
+                        break;
+                    }
+                }
+            }
+        } else {
+            var allStages = await Promise.all(
+                availableWikis.map(function (sw) {
+                    return fetchWikiCategoriesAndMappings(sw, catCache);
+                })
+            );
+            var combinedInfos = [];
+            var allCombinedNs14 = [];
+            for (var cs = 0; cs < allStages.length; cs++) {
+                var cStage = allStages[cs];
+                if (!cStage.fCats || cStage.fCats.length === 0) {
+                    continue;
+                }
+                var cInfo = collectWikiCandidateInfo(
+                    cStage.srcWiki,
+                    cStage.fCats,
+                    cStage.mappings,
+                    existingSet,
+                    missingSeen
+                );
+                combinedInfos.push({ srcWiki: cStage.srcWiki, info: cInfo });
+                for (var cci = 0; cci < cInfo.ns14Candidates.length; cci++) {
+                    allCombinedNs14.push(cInfo.ns14Candidates[cci]);
+                }
+            }
+            await ensureCandidateMetadataLoaded(allCombinedNs14, combinedMetaMap, combinedParentMap);
+            for (var ci = 0; ci < combinedInfos.length; ci++) {
+                applyWikiCandidateStage(combinedInfos[ci].srcWiki, combinedInfos[ci].info);
             }
         }
 
@@ -535,6 +696,55 @@ function createSyncEngine(deps) {
         var list = Array.isArray(titles) ? titles : [];
         var delaySec = (typeof opts.delaySec === 'number' && opts.delaySec >= 0) ? opts.delaySec : cfg.DEFAULT_DELAY_SEC;
         var delayMs = delaySec * 1000;
+        var concurrency = (opts.dryRun && typeof opts.concurrency === 'number' && opts.concurrency > 1)
+            ? Math.min(Math.floor(opts.concurrency), 8)
+            : 1;
+
+        var activeWikis = resolveActiveWikis(opts.wikiMode || 'fallback', opts.enabledSites);
+        var siteFilter = activeWikis.map(function (w) { return w.site; }).join('|');
+        var wdEntityMap = new Map();
+        if (opts.wdEntityCache) {
+            var hintRead = (opts.wdEntityCache.map && typeof opts.wdEntityCache.siteFilter === 'string')
+                ? (opts.wdEntityCache.siteFilter === siteFilter ? opts.wdEntityCache.map : null)
+                : opts.wdEntityCache;
+            if (hintRead instanceof Map) {
+                hintRead.forEach(function (val, k) { wdEntityMap.set(k, val); });
+            } else if (hintRead && typeof hintRead === 'object') {
+                var hKeys = Object.keys(hintRead);
+                for (var hk = 0; hk < hKeys.length; hk++) {
+                    wdEntityMap.set(hKeys[hk], hintRead[hKeys[hk]]);
+                }
+            }
+        }
+
+        var pageOpts = Object.assign({}, opts, {
+            wdEntityCache: { siteFilter: siteFilter, map: wdEntityMap }
+        });
+        var prefetchChunkSize = cfg.BATCH_SIZE || 50;
+        var prefetchedUntil = 0;
+
+        async function ensurePrefetchedForIndex(startIdx) {
+            if (startIdx < prefetchedUntil) {
+                return;
+            }
+            var endIdx = Math.min(list.length, startIdx + prefetchChunkSize);
+            prefetchedUntil = endIdx;
+            if (!apiClient || typeof apiClient.prefetchBatchContext !== 'function') {
+                return;
+            }
+            var slice = list.slice(startIdx, endIdx);
+            try {
+                var pf = await apiClient.prefetchBatchContext(slice, siteFilter, wdEntityMap);
+                if (pf && pf.entitiesByQid) {
+                    var pfKeys = Object.keys(pf.entitiesByQid);
+                    for (var pk = 0; pk < pfKeys.length; pk++) {
+                        wdEntityMap.set(pfKeys[pk], pf.entitiesByQid[pfKeys[pk]]);
+                    }
+                }
+            } catch (ignorePrefetchErr) {
+                // Fallback safely to per-page fetch with retry inside analyzePage
+            }
+        }
 
         var summary = {
             total: list.length,
@@ -547,68 +757,78 @@ function createSyncEngine(deps) {
             missingFrequency: Object.create(null)
         };
 
-        for (var i = 0; i < list.length; i++) {
-            if (cb.isStopped && cb.isStopped()) {
-                summary.stopped = true;
-                break;
+        async function waitInterPageDelay() {
+            if (!(cb.isStopped && cb.isStopped()) && delayMs > 0) {
+                if (customSleepFn) {
+                    await customSleepFn(delayMs);
+                } else {
+                    await defaultCancellableSleep(delayMs, cb.isStopped);
+                }
             }
+        }
 
-            var rawTitle = list[i];
-            var analysis = null;
-
-            try {
-                analysis = await analyzePage(rawTitle, opts);
-
-                // Aggregate missingInHindi frequency across analyzed pages
-                if (Array.isArray(analysis.missingInHindi)) {
-                    for (var m = 0; m < analysis.missingInHindi.length; m++) {
-                        var mTitle = analysis.missingInHindi[m].foreignTitle;
-                        if (mTitle) {
-                            summary.missingFrequency[mTitle] = (summary.missingFrequency[mTitle] || 0) + 1;
+        async function finalizeAnalyzedItem(rawTitle, idx, analysis, err) {
+            var activeErr = err || null;
+            if (!activeErr && analysis) {
+                try {
+                    if (Array.isArray(analysis.missingInHindi)) {
+                        for (var m = 0; m < analysis.missingInHindi.length; m++) {
+                            var mTitle = analysis.missingInHindi[m].foreignTitle;
+                            if (mTitle) {
+                                summary.missingFrequency[mTitle] = (summary.missingFrequency[mTitle] || 0) + 1;
+                            }
                         }
                     }
-                }
 
-                if (cb.onPageAnalyzed) {
-                    await cb.onPageAnalyzed(analysis, i);
-                }
+                    if (cb.onPageAnalyzed) {
+                        await cb.onPageAnalyzed(analysis, idx);
+                    }
 
-                if (!opts.dryRun && analysis.status === 'ready' && typeof cb.confirmSave === 'function') {
-                    var selection = await cb.confirmSave(analysis);
-                    if (selection && !selection.skip) {
-                        var editRes = await saveAnalyzedPage(analysis, selection);
-                        if (editRes && !editRes.skipped) {
-                            analysis.saved = true;
-                            analysis.editResult = editRes;
-                            summary.edited++;
+                    if (!opts.dryRun && analysis.status === 'ready' && typeof cb.confirmSave === 'function') {
+                        var selection = await cb.confirmSave(analysis);
+                        if (selection && !selection.skip) {
+                            var editRes = await saveAnalyzedPage(analysis, selection);
+                            if (editRes && !editRes.skipped) {
+                                analysis.saved = true;
+                                analysis.editResult = editRes;
+                                summary.edited++;
+                            } else {
+                                summary.skipped++;
+                            }
                         } else {
+                            analysis.saved = false;
                             summary.skipped++;
                         }
                     } else {
-                        analysis.saved = false;
                         summary.skipped++;
                     }
-                } else if (opts.dryRun && analysis.status === 'ready') {
-                    summary.skipped++;
-                } else {
-                    summary.skipped++;
-                }
 
-                summary.results.push(analysis);
-            } catch (err) {
+                    summary.results.push(analysis);
+                } catch (innerErr) {
+                    activeErr = innerErr;
+                }
+            }
+
+            if (activeErr) {
+                var errMsg = activeErr && activeErr.message ? activeErr.message : String(activeErr);
+                if (analysis) {
+                    analysis.status = 'error';
+                    analysis.skipReason = errMsg;
+                    analysis.saved = false;
+                }
                 summary.errors++;
                 summary.skipped++;
                 var errObj = {
                     title: rawTitle,
-                    canonicalTitle: rawTitle,
+                    canonicalTitle: (analysis && analysis.canonicalTitle) ? analysis.canonicalTitle : rawTitle,
                     status: 'error',
-                    skipReason: err && err.message ? err.message : String(err),
-                    proposedCategories: [],
-                    missingInHindi: []
+                    skipReason: errMsg,
+                    proposedCategories: (analysis && Array.isArray(analysis.proposedCategories)) ? analysis.proposedCategories : [],
+                    missingInHindi: (analysis && Array.isArray(analysis.missingInHindi)) ? analysis.missingInHindi : []
                 };
                 summary.results.push(errObj);
                 if (cb.onLog) {
-                    cb.onLog('त्रुटि (' + rawTitle + '): ' + errObj.skipReason, 'error');
+                    cb.onLog('त्रुटि (' + rawTitle + '): ' + errMsg, 'error');
                 }
             }
 
@@ -622,13 +842,52 @@ function createSyncEngine(deps) {
                     errors: summary.errors
                 });
             }
+        }
 
-            // BUG-20 FIX: Enforce rate-limit delay between ALL pages (including skipped, dry-run, and errored)
-            if (i < list.length - 1 && !(cb.isStopped && cb.isStopped()) && delayMs > 0) {
-                if (customSleepFn) {
-                    await customSleepFn(delayMs);
-                } else {
-                    await defaultCancellableSleep(delayMs, cb.isStopped);
+        for (var i = 0; i < list.length; i += concurrency) {
+            if (cb.isStopped && cb.isStopped()) {
+                summary.stopped = true;
+                break;
+            }
+
+            await ensurePrefetchedForIndex(i);
+            if (cb.isStopped && cb.isStopped()) {
+                summary.stopped = true;
+                break;
+            }
+
+            if (concurrency === 1) {
+                var singleTitle = list[i];
+                var singleAnalysis = null;
+                var singleErr = null;
+                try {
+                    singleAnalysis = await analyzePage(singleTitle, pageOpts);
+                } catch (err) {
+                    singleErr = err;
+                }
+                await finalizeAnalyzedItem(singleTitle, i, singleAnalysis, singleErr);
+                if (i < list.length - 1) {
+                    await waitInterPageDelay();
+                }
+            } else {
+                var chunk = list.slice(i, i + concurrency);
+                var outcomes = await Promise.all(chunk.map(async function (chunkTitle) {
+                    try {
+                        return { analysis: await analyzePage(chunkTitle, pageOpts), err: null };
+                    } catch (err) {
+                        return { analysis: null, err: err };
+                    }
+                }));
+                for (var k = 0; k < outcomes.length; k++) {
+                    var globalIdx = i + k;
+                    await finalizeAnalyzedItem(chunk[k], globalIdx, outcomes[k].analysis, outcomes[k].err);
+                    if (globalIdx < list.length - 1 && delayMs > 0) {
+                        await waitInterPageDelay();
+                        if (cb.isStopped && cb.isStopped()) {
+                            summary.stopped = true;
+                            break;
+                        }
+                    }
                 }
             }
         }

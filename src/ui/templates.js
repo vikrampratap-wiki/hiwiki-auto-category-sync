@@ -120,6 +120,17 @@ function buildResponsiveCss() {
         '.catsync-chip { display:inline-flex; align-items:center; gap:6px; background:#eaecf0; border:1px solid #c8ccd1; border-radius:12px; padding:2px 8px; font-size:12px; margin:2px; }',
         '.catsync-helper-grid { display:flex; flex-wrap:wrap; gap:12px; }',
         '.catsync-helper-card { flex:1 1 310px; min-width:0; background:#f8f9fa; border:1px solid #c8ccd1; border-radius:4px; padding:12px 14px; }',
+        '.catsync-results-wrap { margin-bottom:14px; display:none; background:#fff; border:1px solid #c8ccd1; border-radius:4px; padding:10px 12px; }',
+        '.catsync-results-table { width:100%; border-collapse:collapse; font-size:13px; background:#fff; margin-top:6px; }',
+        '.catsync-results-table th, .catsync-results-table td { border:1px solid #a2a9b1; padding:7px 9px; vertical-align:top; text-align:left; }',
+        '.catsync-results-table th { background:#eaecf0; font-weight:bold; }',
+        '.catsync-diff-row td { background:#fafafa; padding:8px; }',
+        '.catsync-cat-check-list { display:flex; flex-wrap:wrap; gap:4px 8px; margin-top:4px; }',
+        '.catsync-cat-check-item { display:inline-flex; align-items:center; gap:4px; font-size:12px; background:#eaf3ff; border:1px solid #c0d4f7; border-radius:3px; padding:1px 6px; cursor:pointer; }',
+        '.catsync-status-ready { color:#3366cc; font-weight:bold; }',
+        '.catsync-status-saved { color:#14866d; font-weight:bold; }',
+        '.catsync-status-skipped { color:#54595d; font-weight:bold; }',
+        '.catsync-status-error { color:#d33; font-weight:bold; }',
         '@media (max-width: 640px) {',
         '  .catsync-container { padding:10px; }',
         '  .catsync-col-2a, .catsync-col-2b, .catsync-helper-card { flex:1 1 100%; }',
@@ -301,7 +312,7 @@ function buildMainHtml(options) {
 
     parts.push('<div class="catsync-flex-row" style="align-items:center; gap:8px 16px; font-size:12px; margin-bottom:8px;">');
     parts.push('<label style="cursor:pointer;"><input type="checkbox" id="catsync-auto-prefilter" checked /> स्वतः विकीडेटा छन्नी</label>');
-    parts.push('<label style="cursor:pointer;"><input type="checkbox" id="catsync-dryrun" /> परीक्षण मोड (Dry Run)</label>');
+    parts.push('<label style="cursor:pointer;"><input type="checkbox" id="catsync-dryrun" /> परीक्षण मोड (Dry Run — तीव्र स्कैन व तालिका समीक्षा)</label>');
     parts.push('<label style="cursor:pointer;"><input type="checkbox" id="catsync-auto-trim" checked /> पूर्ण पृष्ठ 2A से हटाएँ</label>');
     parts.push('<label style="cursor:pointer;"><input type="checkbox" id="catsync-remove-uncat" checked /> {{श्रेणीहीन}} हटाएँ</label>');
     parts.push('<label style="cursor:pointer;"><input type="checkbox" id="catsync-defaultsort-auto" checked /> DEFAULTSORT सुझाव</label>');
@@ -351,6 +362,27 @@ function buildMainHtml(options) {
     parts.push('<button id="catsync-review-save" type="button" class="mw-ui-button mw-ui-progressive" style="font-weight:bold;">सहेजें (पुष्टि करें)</button>');
     parts.push('<button id="catsync-review-skip" type="button" class="mw-ui-button">छोड़ें</button>');
     parts.push('</div>');
+    parts.push('</div>');
+
+    // === श्रेणी समन्वयन विवरण तालिका (DupRefFixer शैली) ===
+    parts.push('<div id="catsync-results-wrap" class="catsync-results-wrap">');
+    parts.push('<div class="catsync-flex-between" style="margin-bottom:6px;">');
+    parts.push('<span style="font-weight:bold; font-size:13px; color:#202122;">श्रेणी समन्वयन विवरण तालिका:</span>');
+    parts.push('<div class="catsync-btn-row" style="gap:6px;">');
+    parts.push('<button id="catsync-save-all-ready-btn" type="button" class="mw-ui-button mw-ui-progressive" style="padding:4px 12px; cursor:pointer; font-size:12px; font-weight:bold; display:none;">सभी तैयार पृष्ठ सहेजें</button>');
+    parts.push('<button id="catsync-clear-done-rows-btn" type="button" class="mw-ui-button" style="padding:3px 9px; cursor:pointer; font-size:12px;" disabled>पूर्ण प्रविष्टियाँ हटाएँ</button>');
+    parts.push('<button id="catsync-clear-table-btn" type="button" class="mw-ui-button" style="padding:3px 9px; cursor:pointer; font-size:12px;" disabled>पूरी तालिका साफ़ करें</button>');
+    parts.push('</div>');
+    parts.push('</div>');
+    parts.push('<table class="wikitable catsync-results-table">');
+    parts.push('<thead><tr>');
+    parts.push('<th style="width:20%;">पृष्ठ शीर्षक</th>');
+    parts.push('<th style="width:45%;">विवरण (प्रस्तावित / जोड़ी गई श्रेणियाँ)</th>');
+    parts.push('<th style="width:13%;">स्थिति</th>');
+    parts.push('<th style="width:22%;">कार्यवाही</th>');
+    parts.push('</tr></thead>');
+    parts.push('<tbody id="catsync-results-tbody"></tbody>');
+    parts.push('</table>');
     parts.push('</div>');
 
     // === प्रणाली लॉग बॉक्स ===

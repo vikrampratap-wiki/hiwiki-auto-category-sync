@@ -1814,6 +1814,8 @@
             var defaultMaxlag = opts.maxlag !== undefined ? opts.maxlag : config.DEFAULT_MAXLAG;
 
             var defaultCatCache = new Map();
+            var catMetaCache = new Map();
+            var qidToCatCacheKeys = new Map();
             var wdqsReadBypassUntil = 0;
 
             async function callWithRetry(api, methodName, params) {
@@ -2029,24 +2031,29 @@
                 };
             }
 
-            async function fetchCategoryMetadataBatch(catTitles) {
+            async function fetchCategoryMetadataBatch(catTitles, useCache) {
                 var result = Object.create(null);
                 if (!Array.isArray(catTitles) || catTitles.length === 0) {
                     return result;
                 }
 
-                var unique = [];
+                var enableCache = useCache !== false;
+                var uncached = [];
                 var seen = Object.create(null);
                 for (var i = 0; i < catTitles.length; i++) {
                     var norm = categoryFilter.normalizeCategoryTitle(catTitles[i]);
                     if (norm && !Object.prototype.hasOwnProperty.call(seen, norm)) {
                         seen[norm] = true;
-                        unique.push(norm);
+                        if (enableCache && catMetaCache.has(norm)) {
+                            result[norm] = catMetaCache.get(norm);
+                        } else {
+                            uncached.push(norm);
+                        }
                     }
                 }
 
-                for (var b = 0; b < unique.length; b += config.BATCH_SIZE) {
-                    var batch = unique.slice(b, b + config.BATCH_SIZE);
+                for (var b = 0; b < uncached.length; b += config.BATCH_SIZE) {
+                    var batch = uncached.slice(b, b + config.BATCH_SIZE);
                     var reqParams = {
                         action: 'query',
                         titles: batch,
@@ -2171,6 +2178,19 @@
                             };
                         } else if (resolvedMeta) {
                             result[reqTitle] = resolvedMeta;
+                        }
+                        if (enableCache && result[reqTitle]) {
+                            catMetaCache.set(reqTitle, result[reqTitle]);
+                        }
+                    }
+
+                    if (enableCache) {
+                        var metaCanonicalKeys = Object.keys(result);
+                        for (var mk = 0; mk < metaCanonicalKeys.length; mk++) {
+                            var cKey = metaCanonicalKeys[mk];
+                            if (result[cKey] && !catMetaCache.has(cKey)) {
+                                catMetaCache.set(cKey, result[cKey]);
+                            }
                         }
                     }
                 }
@@ -2397,6 +2417,15 @@
                         if (normMap[srcTitle]) {
                             mappedByNormSource[normMap[srcTitle]] = entry;
                         }
+                        if (ent.id && activeCache === defaultCatCache) {
+                            if (!qidToCatCacheKeys.has(ent.id)) {
+                                qidToCatCacheKeys.set(ent.id, new Set());
+                            }
+                            qidToCatCacheKeys.get(ent.id).add(site + '|' + srcTitle);
+                            if (normMap[srcTitle]) {
+                                qidToCatCacheKeys.get(ent.id).add(site + '|' + normMap[srcTitle]);
+                            }
+                        }
                     }
 
                     for (var u = 0; u < batch.length; u++) {
@@ -2422,6 +2451,68 @@
                 }
 
                 return results;
+            }
+
+            function extractOrderedPagesFromQuery(queryObj, batch) {
+                var pagesObj = (queryObj && queryObj.pages) ? queryObj.pages : {};
+                var normMap = Object.create(null);
+                var redirMap = Object.create(null);
+                if (Array.isArray(queryObj && queryObj.normalized)) {
+                    for (var nm = 0; nm < queryObj.normalized.length; nm++) {
+                        if (queryObj.normalized[nm] && queryObj.normalized[nm].from && queryObj.normalized[nm].to) {
+                            normMap[queryObj.normalized[nm].from] = queryObj.normalized[nm].to;
+                        }
+                    }
+                }
+                if (Array.isArray(queryObj && queryObj.redirects)) {
+                    for (var rd = 0; rd < queryObj.redirects.length; rd++) {
+                        if (queryObj.redirects[rd] && queryObj.redirects[rd].from && queryObj.redirects[rd].to) {
+                            redirMap[queryObj.redirects[rd].from] = queryObj.redirects[rd].to;
+                        }
+                    }
+                }
+
+                var pageByTitle = Object.create(null);
+                var pageKeys = Object.keys(pagesObj);
+                for (var pk = 0; pk < pageKeys.length; pk++) {
+                    var rawPg = pagesObj[pageKeys[pk]];
+                    if (rawPg && rawPg.title) {
+                        pageByTitle[rawPg.title] = rawPg;
+                    }
+                }
+
+                // Preserve user's batch input order instead of sorting by numeric pageid
+                var orderedPages = [];
+                var seenPageSet = new Set();
+                var batchToFinalTitle = Object.create(null);
+                for (var bi = 0; bi < batch.length; bi++) {
+                    var currName = batch[bi];
+                    for (var hop = 0; hop < 5; hop++) {
+                        var nextName = normMap[currName] || redirMap[currName];
+                        if (!nextName || nextName === currName) {
+                            break;
+                        }
+                        currName = nextName;
+                    }
+                    var matchedPg = pageByTitle[currName] || pageByTitle[batch[bi]] || null;
+                    if (matchedPg) {
+                        if (matchedPg.title) {
+                            batchToFinalTitle[batch[bi]] = matchedPg.title;
+                        }
+                        if (!seenPageSet.has(matchedPg)) {
+                            seenPageSet.add(matchedPg);
+                            orderedPages.push(matchedPg);
+                        }
+                    }
+                }
+                for (var fk = 0; fk < pageKeys.length; fk++) {
+                    var fallbackPg = pagesObj[pageKeys[fk]];
+                    if (fallbackPg && !seenPageSet.has(fallbackPg)) {
+                        seenPageSet.add(fallbackPg);
+                        orderedPages.push(fallbackPg);
+                    }
+                }
+                return { orderedPages: orderedPages, batchToFinalTitle: batchToFinalTitle };
             }
 
             async function executeBatchPreFilter(titles, options) {
@@ -2450,6 +2541,7 @@
                 var seenValid = Object.create(null);
                 var rejected = [];
                 var titleToQid = Object.create(null);
+                var entitiesByQid = Object.create(null);
                 var siteFilter = enabledSites.join('|');
 
                 for (var b = 0; b < dedupInput.length; b += config.BATCH_SIZE) {
@@ -2462,62 +2554,8 @@
                         redirects: 1
                     });
 
-                    var queryObj = (hiData && hiData.query) ? hiData.query : {};
-                    var pagesObj = queryObj.pages || {};
-                    var normMap = Object.create(null);
-                    var redirMap = Object.create(null);
-                    if (Array.isArray(queryObj.normalized)) {
-                        for (var nm = 0; nm < queryObj.normalized.length; nm++) {
-                            if (queryObj.normalized[nm] && queryObj.normalized[nm].from && queryObj.normalized[nm].to) {
-                                normMap[queryObj.normalized[nm].from] = queryObj.normalized[nm].to;
-                            }
-                        }
-                    }
-                    if (Array.isArray(queryObj.redirects)) {
-                        for (var rd = 0; rd < queryObj.redirects.length; rd++) {
-                            if (queryObj.redirects[rd] && queryObj.redirects[rd].from && queryObj.redirects[rd].to) {
-                                redirMap[queryObj.redirects[rd].from] = queryObj.redirects[rd].to;
-                            }
-                        }
-                    }
-
-                    var pageByTitle = Object.create(null);
-                    var pageKeys = Object.keys(pagesObj);
-                    for (var pk = 0; pk < pageKeys.length; pk++) {
-                        var rawPg = pagesObj[pageKeys[pk]];
-                        if (!rawPg) {
-                            continue;
-                        }
-                        if (rawPg.title) {
-                            pageByTitle[rawPg.title] = rawPg;
-                        }
-                    }
-
-                    // Preserve user's batch input order instead of sorting by numeric pageid
-                    var orderedPages = [];
-                    var seenPageSet = new Set();
-                    for (var bi = 0; bi < batch.length; bi++) {
-                        var currName = batch[bi];
-                        for (var hop = 0; hop < 5; hop++) {
-                            var nextName = normMap[currName] || redirMap[currName];
-                            if (!nextName || nextName === currName) {
-                                break;
-                            }
-                            currName = nextName;
-                        }
-                        var matchedPg = pageByTitle[currName] || pageByTitle[batch[bi]] || null;
-                        if (matchedPg && !seenPageSet.has(matchedPg)) {
-                            seenPageSet.add(matchedPg);
-                            orderedPages.push(matchedPg);
-                        }
-                    }
-                    for (var fk = 0; fk < pageKeys.length; fk++) {
-                        var fallbackPg = pagesObj[pageKeys[fk]];
-                        if (fallbackPg && !seenPageSet.has(fallbackPg)) {
-                            seenPageSet.add(fallbackPg);
-                            orderedPages.push(fallbackPg);
-                        }
-                    }
+                    var extracted = extractOrderedPagesFromQuery(hiData && hiData.query, batch);
+                    var orderedPages = extracted.orderedPages;
 
                     // Preserve ordered candidate list + qid -> Set<title> (no overwrite or duplication)
                     var qidToTitles = new Map();
@@ -2560,6 +2598,12 @@
                         for (var qIdx = 0; qIdx < qidList.length; qIdx++) {
                             var currQid = qidList[qIdx];
                             var ent = resolvedEntities[currQid];
+                            if (ent) {
+                                entitiesByQid[currQid] = ent;
+                                if (ent.id && ent.id !== currQid) {
+                                    entitiesByQid[ent.id] = ent;
+                                }
+                            }
                             var sitelinks = (ent && ent.sitelinks) ? ent.sitelinks : {};
                             var hasValidLink = false;
 
@@ -2597,7 +2641,104 @@
                 return {
                     valid: valid,
                     rejected: rejected,
-                    titleToQid: titleToQid
+                    titleToQid: titleToQid,
+                    entitiesByQid: entitiesByQid,
+                    siteFilter: siteFilter
+                };
+            }
+
+            async function prefetchBatchContext(titles, siteFilter, hintEntities) {
+                var list = Array.isArray(titles)
+                    ? titles.map(wikitextMod.normalizePageTitle).filter(Boolean)
+                    : wikitextMod.cleanPageList(String(titles || ''));
+
+                var dedup = [];
+                var seen = Object.create(null);
+                for (var i = 0; i < list.length; i++) {
+                    if (!Object.prototype.hasOwnProperty.call(seen, list[i])) {
+                        seen[list[i]] = true;
+                        dedup.push(list[i]);
+                    }
+                }
+
+                var titleToQid = Object.create(null);
+                var entitiesByQid = Object.create(null);
+                if (dedup.length === 0) {
+                    return { titleToQid: titleToQid, entitiesByQid: entitiesByQid, siteFilter: siteFilter || '' };
+                }
+
+                function getHintEntity(q) {
+                    if (!hintEntities) {
+                        return null;
+                    }
+                    return (hintEntities instanceof Map)
+                        ? hintEntities.get(q)
+                        : (Object.prototype.hasOwnProperty.call(hintEntities, q) ? hintEntities[q] : null);
+                }
+
+                for (var b = 0; b < dedup.length; b += config.BATCH_SIZE) {
+                    var batch = dedup.slice(b, b + config.BATCH_SIZE);
+                    var hiData = await callWithRetry(hiApi, 'get', {
+                        action: 'query',
+                        titles: batch,
+                        prop: 'pageprops',
+                        ppprop: 'wikibase_item',
+                        redirects: 1
+                    });
+
+                    var extracted = extractOrderedPagesFromQuery(hiData && hiData.query, batch);
+                    var orderedPages = extracted.orderedPages;
+                    var missingQids = [];
+                    var qidSeen = Object.create(null);
+
+                    for (var p = 0; p < orderedPages.length; p++) {
+                        var pg = orderedPages[p];
+                        if (!pg || pg.missing !== undefined || pg.invalid !== undefined) {
+                            continue;
+                        }
+                        var q = pg.pageprops && pg.pageprops.wikibase_item;
+                        if (!q) {
+                            continue;
+                        }
+                        if (pg.title) {
+                            titleToQid[pg.title] = q;
+                        }
+                        var hintEnt = getHintEntity(q);
+                        if (hintEnt) {
+                            entitiesByQid[q] = hintEnt;
+                        } else if (!Object.prototype.hasOwnProperty.call(qidSeen, q)) {
+                            qidSeen[q] = true;
+                            missingQids.push(q);
+                        }
+                    }
+
+                    for (var bi = 0; bi < batch.length; bi++) {
+                        var resolvedTitle = extracted.batchToFinalTitle[batch[bi]];
+                        if (resolvedTitle && titleToQid[resolvedTitle]) {
+                            titleToQid[batch[bi]] = titleToQid[resolvedTitle];
+                        }
+                    }
+
+                    if (missingQids.length > 0) {
+                        var fetched = await fetchWikidataEntitiesByQids(missingQids, siteFilter);
+                        var fKeys = Object.keys(fetched);
+                        for (var fk = 0; fk < fKeys.length; fk++) {
+                            var reqQ = fKeys[fk];
+                            var fEnt = fetched[reqQ];
+                            if (fEnt) {
+                                entitiesByQid[reqQ] = fEnt;
+                                if (fEnt.id && fEnt.id !== reqQ) {
+                                    entitiesByQid[fEnt.id] = fEnt;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                return {
+                    titleToQid: titleToQid,
+                    entitiesByQid: entitiesByQid,
+                    siteFilter: siteFilter || ''
                 };
             }
 
@@ -2641,6 +2782,7 @@
             async function createCategory(hiCatTitle, wikitext, summary) {
                 var payload = buildCreateCategoryPayload(hiCatTitle, wikitext, summary);
                 var res = await callWithRetry(hiApi, 'postWithEditToken', payload);
+                catMetaCache.delete(categoryFilter.normalizeCategoryTitle(hiCatTitle));
                 return (res && res.edit) ? res.edit : res;
             }
 
@@ -2658,7 +2800,14 @@
 
             async function addWikidataSitelink(qid, site, title, summary) {
                 var payload = buildAddSitelinkPayload(qid, site, title, summary);
-                return await callWithRetry(wdApi, 'postWithEditToken', payload);
+                var res = await callWithRetry(wdApi, 'postWithEditToken', payload);
+                if ((!site || site === 'hiwiki') && qid && qidToCatCacheKeys.has(qid)) {
+                    qidToCatCacheKeys.get(qid).forEach(function (ck) {
+                        defaultCatCache.delete(ck);
+                    });
+                    qidToCatCacheKeys.delete(qid);
+                }
+                return res;
             }
 
             async function loadUserIgnoreConfig(username) {
@@ -2724,6 +2873,7 @@
                 fetchWikidataEntitiesByQids: fetchWikidataEntitiesByQids,
                 fetchWikidataCategoryMappings: fetchWikidataCategoryMappings,
                 executeBatchPreFilter: executeBatchPreFilter,
+                prefetchBatchContext: prefetchBatchContext,
                 editPage: editPage,
                 buildCreateCategoryPayload: buildCreateCategoryPayload,
                 createCategory: createCategory,
@@ -3515,6 +3665,140 @@
                 };
             }
 
+            function readWdEntityFromCache(wdCache, qid, siteFilter) {
+                if (!wdCache || !qid) {
+                    return { hit: false, entity: null };
+                }
+                var mapOrObj = wdCache;
+                if (wdCache.map && typeof wdCache.siteFilter === 'string') {
+                    if (wdCache.siteFilter !== siteFilter) {
+                        return { hit: false, entity: null };
+                    }
+                    mapOrObj = wdCache.map;
+                }
+                if (mapOrObj instanceof Map) {
+                    return mapOrObj.has(qid) ? { hit: true, entity: mapOrObj.get(qid) } : { hit: false, entity: null };
+                }
+                if (Object.prototype.hasOwnProperty.call(mapOrObj, qid)) {
+                    return { hit: true, entity: mapOrObj[qid] };
+                }
+                return { hit: false, entity: null };
+            }
+
+            function writeWdEntityToCache(wdCache, qid, entity) {
+                if (!wdCache || !qid) {
+                    return;
+                }
+                var mapOrObj = wdCache.map || wdCache;
+                if (mapOrObj instanceof Map) {
+                    mapOrObj.set(qid, entity);
+                } else {
+                    mapOrObj[qid] = entity;
+                }
+            }
+
+            async function fetchWikiCategoriesAndMappings(srcWiki, categoryCache) {
+                var fCats = await apiClient.fetchForeignCategories(srcWiki, srcWiki.title);
+                if (!fCats || fCats.length === 0) {
+                    return { srcWiki: srcWiki, fCats: [], mappings: {} };
+                }
+                var mappings = await apiClient.fetchWikidataCategoryMappings(srcWiki.site, fCats, categoryCache);
+                return { srcWiki: srcWiki, fCats: fCats, mappings: mappings };
+            }
+
+            function collectWikiCandidateInfo(srcWiki, fCats, mappings, existingSet, missingSeen) {
+                var ns14Candidates = [];
+                var sourceCatByHi = Object.create(null);
+                var localRejected = [];
+                var localMissing = [];
+
+                for (var fc = 0; fc < fCats.length; fc++) {
+                    var fCat = fCats[fc];
+                    var mapping = mappings[fCat];
+                    if (!mapping || !mapping.hiTitle) {
+                        if (srcWiki.site === 'enwiki' && !Object.prototype.hasOwnProperty.call(missingSeen, fCat)) {
+                            missingSeen[fCat] = true;
+                            var suggestion = categoryFilter.suggestHindiCategory(fCat, Array.from(existingSet));
+                            localMissing.push({
+                                foreignTitle: fCat,
+                                sourceWiki: srcWiki.site,
+                                suggestedHiTitle: suggestion.suggestedTitle,
+                                suggestedParents: suggestion.parents
+                            });
+                        }
+                        continue;
+                    }
+
+                    if (!mapping.isNs14) {
+                        localRejected.push({
+                            title: mapping.hiTitle,
+                            code: 'not_ns14',
+                            reason: 'विकीडेटा sitelink नामस्थान 14 (श्रेणी:) नहीं है'
+                        });
+                        continue;
+                    }
+
+                    var normHi = categoryFilter.normalizeCategoryTitle(mapping.hiTitle);
+                    if (normHi && ns14Candidates.indexOf(normHi) === -1) {
+                        ns14Candidates.push(normHi);
+                    }
+                    if (normHi && !sourceCatByHi[normHi]) {
+                        sourceCatByHi[normHi] = fCat;
+                    }
+                }
+
+                return {
+                    ns14Candidates: ns14Candidates,
+                    sourceCatByHi: sourceCatByHi,
+                    rejected: localRejected,
+                    missing: localMissing
+                };
+            }
+
+            async function ensureCandidateMetadataLoaded(ns14List, combinedMetaMap, combinedParentMap) {
+                if (!Array.isArray(ns14List) || ns14List.length === 0) {
+                    return;
+                }
+                var missingMeta = [];
+                var seenMeta = Object.create(null);
+                for (var i = 0; i < ns14List.length; i++) {
+                    var cand = ns14List[i];
+                    if (cand && !Object.prototype.hasOwnProperty.call(combinedMetaMap, cand) && !Object.prototype.hasOwnProperty.call(seenMeta, cand)) {
+                        seenMeta[cand] = true;
+                        missingMeta.push(cand);
+                    }
+                }
+                if (missingMeta.length > 0) {
+                    var fetchedMap = await apiClient.fetchCategoryMetadataBatch(missingMeta);
+                    var redirectTargetsToFetch = [];
+                    var candKeys = Object.keys(fetchedMap);
+                    for (var ck = 0; ck < candKeys.length; ck++) {
+                        var cm = fetchedMap[candKeys[ck]];
+                        if (
+                            cm &&
+                            cm.redirectTarget &&
+                            !Object.prototype.hasOwnProperty.call(fetchedMap, cm.redirectTarget) &&
+                            !Object.prototype.hasOwnProperty.call(combinedMetaMap, cm.redirectTarget) &&
+                            redirectTargetsToFetch.indexOf(cm.redirectTarget) === -1
+                        ) {
+                            redirectTargetsToFetch.push(cm.redirectTarget);
+                        }
+                    }
+                    if (redirectTargetsToFetch.length > 0) {
+                        var redirMetaMap = await apiClient.fetchCategoryMetadataBatch(redirectTargetsToFetch);
+                        Object.assign(fetchedMap, redirMetaMap);
+                    }
+                    Object.assign(combinedMetaMap, fetchedMap);
+                    var allMetaKeys = Object.keys(fetchedMap);
+                    for (var mk = 0; mk < allMetaKeys.length; mk++) {
+                        var mEntry = fetchedMap[allMetaKeys[mk]];
+                        if (mEntry && Array.isArray(mEntry.parents)) {
+                            combinedParentMap[mEntry.canonicalTitle || allMetaKeys[mk]] = mEntry.parents.slice();
+                        }
+                    }
+                }
+            }
+
             async function analyzePage(hiTitle, runOpts) {
                 var opts = runOpts || {};
                 var cleanTitle = wikitextMod.normalizePageTitle(hiTitle) || String(hiTitle || '').trim();
@@ -3560,9 +3844,27 @@
                     ? pageData.categories.map(categoryFilter.normalizeCategoryTitle)
                     : wikitextMod.extractExistingCategories(pageData.wikitext).map(function (c) { return c.title; });
 
-                var existingMetaMap = existingCategories.length > 0
-                    ? await apiClient.fetchCategoryMetadataBatch(existingCategories)
-                    : {};
+                var siteFilter = activeWikis.map(function (w) { return w.site; }).join('|');
+                var needsWikidata = Boolean(guards.allowBot && !guards.isRedirect && !guards.isDisambiguation && pageData.qid);
+                var cachedWd = needsWikidata
+                    ? readWdEntityFromCache(opts.wdEntityCache, pageData.qid, siteFilter)
+                    : { hit: true, entity: null };
+
+                var existingMetaPromise = existingCategories.length > 0
+                    ? apiClient.fetchCategoryMetadataBatch(existingCategories)
+                    : Promise.resolve({});
+                var wdEntityPromise = (needsWikidata && !cachedWd.hit)
+                    ? apiClient.fetchWikidataEntitiesByQids([pageData.qid], siteFilter)
+                    : Promise.resolve(null);
+
+                var parallelPair = await Promise.all([existingMetaPromise, wdEntityPromise]);
+                var existingMetaMap = parallelPair[0] || {};
+                var ent = cachedWd.hit
+                    ? cachedWd.entity
+                    : ((parallelPair[1] && parallelPair[1][pageData.qid]) || null);
+                if (needsWikidata && !cachedWd.hit && opts.wdEntityCache) {
+                    writeWdEntityToCache(opts.wdEntityCache, pageData.qid, ent);
+                }
 
                 var combinedMetaMap = Object.assign(Object.create(null), existingMetaMap);
                 var combinedParentMap = Object.create(null);
@@ -3661,9 +3963,6 @@
                     };
                 }
 
-                var siteFilter = activeWikis.map(function (w) { return w.site; }).join('|');
-                var entitiesMap = await apiClient.fetchWikidataEntitiesByQids([pageData.qid], siteFilter);
-                var ent = entitiesMap[pageData.qid] || null;
                 var resolvedQid = (ent && ent.id) ? ent.id : pageData.qid;
                 var sitelinks = (ent && ent.sitelinks) ? ent.sitelinks : {};
 
@@ -3715,82 +4014,18 @@
                 var warnings = [];
                 var usedWikiNames = [];
 
-                for (var sIdx = 0; sIdx < availableWikis.length; sIdx++) {
-                    var srcWiki = availableWikis[sIdx];
-                    var fCats = await apiClient.fetchForeignCategories(srcWiki, srcWiki.title);
-                    if (!fCats || fCats.length === 0) {
-                        continue;
+                function applyWikiCandidateStage(srcWiki, info) {
+                    for (var lm = 0; lm < info.missing.length; lm++) {
+                        missingInHindi.push(info.missing[lm]);
                     }
-
-                    var mappings = await apiClient.fetchWikidataCategoryMappings(srcWiki.site, fCats);
-                    var ns14Candidates = [];
-                    var sourceCatByHi = Object.create(null);
-
-                    for (var fc = 0; fc < fCats.length; fc++) {
-                        var fCat = fCats[fc];
-                        var mapping = mappings[fCat];
-                        if (!mapping || !mapping.hiTitle) {
-                            if (srcWiki.site === 'enwiki' && !Object.prototype.hasOwnProperty.call(missingSeen, fCat)) {
-                                missingSeen[fCat] = true;
-                                var suggestion = categoryFilter.suggestHindiCategory(fCat, Array.from(existingSet));
-                                missingInHindi.push({
-                                    foreignTitle: fCat,
-                                    sourceWiki: srcWiki.site,
-                                    suggestedHiTitle: suggestion.suggestedTitle,
-                                    suggestedParents: suggestion.parents
-                                });
-                            }
-                            continue;
-                        }
-
-                        if (!mapping.isNs14) {
-                            rejectedCategories.push({
-                                title: mapping.hiTitle,
-                                code: 'not_ns14',
-                                reason: 'विकीडेटा sitelink नामस्थान 14 (श्रेणी:) नहीं है'
-                            });
-                            continue;
-                        }
-
-                        var normHi = categoryFilter.normalizeCategoryTitle(mapping.hiTitle);
-                        if (ns14Candidates.indexOf(normHi) === -1) {
-                            ns14Candidates.push(normHi);
-                        }
-                        if (!sourceCatByHi[normHi]) {
-                            sourceCatByHi[normHi] = fCat;
-                        }
+                    for (var lr = 0; lr < info.rejected.length; lr++) {
+                        rejectedCategories.push(info.rejected[lr]);
                     }
 
                     var addedFromThisWiki = 0;
-
-                    if (ns14Candidates.length > 0) {
-                        var candMetaMap = await apiClient.fetchCategoryMetadataBatch(ns14Candidates);
-
-                        // Fetch metadata for any redirect targets so hidden/missing/parents on target are known
-                        var redirectTargetsToFetch = [];
-                        var candKeys = Object.keys(candMetaMap);
-                        for (var ck = 0; ck < candKeys.length; ck++) {
-                            var cm = candMetaMap[candKeys[ck]];
-                            if (cm && cm.redirectTarget && !Object.prototype.hasOwnProperty.call(candMetaMap, cm.redirectTarget)) {
-                                redirectTargetsToFetch.push(cm.redirectTarget);
-                            }
-                        }
-                        if (redirectTargetsToFetch.length > 0) {
-                            var redirMetaMap = await apiClient.fetchCategoryMetadataBatch(redirectTargetsToFetch);
-                            Object.assign(candMetaMap, redirMetaMap);
-                        }
-
-                        Object.assign(combinedMetaMap, candMetaMap);
-                        var allMetaKeys = Object.keys(candMetaMap);
-                        for (var mk = 0; mk < allMetaKeys.length; mk++) {
-                            var mEntry = candMetaMap[allMetaKeys[mk]];
-                            if (mEntry && Array.isArray(mEntry.parents)) {
-                                combinedParentMap[mEntry.canonicalTitle || allMetaKeys[mk]] = mEntry.parents.slice();
-                            }
-                        }
-
+                    if (info.ns14Candidates.length > 0) {
                         var filterRes = categoryFilter.filterCandidateCategories({
-                            candidateTitles: ns14Candidates,
+                            candidateTitles: info.ns14Candidates,
                             existingCats: Array.from(existingSet),
                             categoryMetaMap: combinedMetaMap,
                             parentMap: combinedParentMap,
@@ -3815,7 +4050,7 @@
                                     title: accTitle,
                                     sourceWiki: srcWiki.name,
                                     sourceSite: srcWiki.site,
-                                    sourceCat: sourceCatByHi[accTitle] || '',
+                                    sourceCat: info.sourceCatByHi[accTitle] || '',
                                     selected: true
                                 });
                                 addedFromThisWiki++;
@@ -3826,11 +4061,87 @@
                     if (addedFromThisWiki > 0) {
                         usedWikiNames.push(srcWiki.name);
                     }
+                    return addedFromThisWiki;
+                }
 
-                    // BUG-10 FIX: In fallback mode, ONLY stop when addedFromThisWiki > 0.
-                    // Do NOT stop merely because matchedSourceCats.size > 0!
-                    if (wikiMode === 'fallback' && addedFromThisWiki > 0) {
-                        break;
+                var catCache = opts.categoryCache || null;
+                if (wikiMode === 'fallback') {
+                    var primaryRes = await fetchWikiCategoriesAndMappings(availableWikis[0], catCache);
+                    var primaryAdded = 0;
+                    if (primaryRes.fCats.length > 0) {
+                        var primaryInfo = collectWikiCandidateInfo(
+                            primaryRes.srcWiki,
+                            primaryRes.fCats,
+                            primaryRes.mappings,
+                            existingSet,
+                            missingSeen
+                        );
+                        await ensureCandidateMetadataLoaded(primaryInfo.ns14Candidates, combinedMetaMap, combinedParentMap);
+                        primaryAdded = applyWikiCandidateStage(primaryRes.srcWiki, primaryInfo);
+                    }
+
+                    // BUG-10 FIX: Continue past first wiki when addedFromThisWiki === 0, prefetching fallbacks in parallel
+                    if (primaryAdded === 0 && availableWikis.length > 1) {
+                        var fallbackStages = await Promise.all(
+                            availableWikis.slice(1).map(function (sw) {
+                                return fetchWikiCategoriesAndMappings(sw, catCache);
+                            })
+                        );
+                        var fallbackInfos = [];
+                        var allFallbackNs14 = [];
+                        for (var fs = 0; fs < fallbackStages.length; fs++) {
+                            var fStage = fallbackStages[fs];
+                            if (!fStage.fCats || fStage.fCats.length === 0) {
+                                continue;
+                            }
+                            var fInfo = collectWikiCandidateInfo(
+                                fStage.srcWiki,
+                                fStage.fCats,
+                                fStage.mappings,
+                                existingSet,
+                                missingSeen
+                            );
+                            fallbackInfos.push({ srcWiki: fStage.srcWiki, info: fInfo });
+                            for (var fci = 0; fci < fInfo.ns14Candidates.length; fci++) {
+                                allFallbackNs14.push(fInfo.ns14Candidates[fci]);
+                            }
+                        }
+                        await ensureCandidateMetadataLoaded(allFallbackNs14, combinedMetaMap, combinedParentMap);
+                        for (var fi = 0; fi < fallbackInfos.length; fi++) {
+                            var addedCount = applyWikiCandidateStage(fallbackInfos[fi].srcWiki, fallbackInfos[fi].info);
+                            if (addedCount > 0) {
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    var allStages = await Promise.all(
+                        availableWikis.map(function (sw) {
+                            return fetchWikiCategoriesAndMappings(sw, catCache);
+                        })
+                    );
+                    var combinedInfos = [];
+                    var allCombinedNs14 = [];
+                    for (var cs = 0; cs < allStages.length; cs++) {
+                        var cStage = allStages[cs];
+                        if (!cStage.fCats || cStage.fCats.length === 0) {
+                            continue;
+                        }
+                        var cInfo = collectWikiCandidateInfo(
+                            cStage.srcWiki,
+                            cStage.fCats,
+                            cStage.mappings,
+                            existingSet,
+                            missingSeen
+                        );
+                        combinedInfos.push({ srcWiki: cStage.srcWiki, info: cInfo });
+                        for (var cci = 0; cci < cInfo.ns14Candidates.length; cci++) {
+                            allCombinedNs14.push(cInfo.ns14Candidates[cci]);
+                        }
+                    }
+                    await ensureCandidateMetadataLoaded(allCombinedNs14, combinedMetaMap, combinedParentMap);
+                    for (var ci = 0; ci < combinedInfos.length; ci++) {
+                        applyWikiCandidateStage(combinedInfos[ci].srcWiki, combinedInfos[ci].info);
                     }
                 }
 
@@ -3941,6 +4252,55 @@
                 var list = Array.isArray(titles) ? titles : [];
                 var delaySec = (typeof opts.delaySec === 'number' && opts.delaySec >= 0) ? opts.delaySec : cfg.DEFAULT_DELAY_SEC;
                 var delayMs = delaySec * 1000;
+                var concurrency = (opts.dryRun && typeof opts.concurrency === 'number' && opts.concurrency > 1)
+                    ? Math.min(Math.floor(opts.concurrency), 8)
+                    : 1;
+
+                var activeWikis = resolveActiveWikis(opts.wikiMode || 'fallback', opts.enabledSites);
+                var siteFilter = activeWikis.map(function (w) { return w.site; }).join('|');
+                var wdEntityMap = new Map();
+                if (opts.wdEntityCache) {
+                    var hintRead = (opts.wdEntityCache.map && typeof opts.wdEntityCache.siteFilter === 'string')
+                        ? (opts.wdEntityCache.siteFilter === siteFilter ? opts.wdEntityCache.map : null)
+                        : opts.wdEntityCache;
+                    if (hintRead instanceof Map) {
+                        hintRead.forEach(function (val, k) { wdEntityMap.set(k, val); });
+                    } else if (hintRead && typeof hintRead === 'object') {
+                        var hKeys = Object.keys(hintRead);
+                        for (var hk = 0; hk < hKeys.length; hk++) {
+                            wdEntityMap.set(hKeys[hk], hintRead[hKeys[hk]]);
+                        }
+                    }
+                }
+
+                var pageOpts = Object.assign({}, opts, {
+                    wdEntityCache: { siteFilter: siteFilter, map: wdEntityMap }
+                });
+                var prefetchChunkSize = cfg.BATCH_SIZE || 50;
+                var prefetchedUntil = 0;
+
+                async function ensurePrefetchedForIndex(startIdx) {
+                    if (startIdx < prefetchedUntil) {
+                        return;
+                    }
+                    var endIdx = Math.min(list.length, startIdx + prefetchChunkSize);
+                    prefetchedUntil = endIdx;
+                    if (!apiClient || typeof apiClient.prefetchBatchContext !== 'function') {
+                        return;
+                    }
+                    var slice = list.slice(startIdx, endIdx);
+                    try {
+                        var pf = await apiClient.prefetchBatchContext(slice, siteFilter, wdEntityMap);
+                        if (pf && pf.entitiesByQid) {
+                            var pfKeys = Object.keys(pf.entitiesByQid);
+                            for (var pk = 0; pk < pfKeys.length; pk++) {
+                                wdEntityMap.set(pfKeys[pk], pf.entitiesByQid[pfKeys[pk]]);
+                            }
+                        }
+                    } catch (ignorePrefetchErr) {
+                        // Fallback safely to per-page fetch with retry inside analyzePage
+                    }
+                }
 
                 var summary = {
                     total: list.length,
@@ -3953,68 +4313,78 @@
                     missingFrequency: Object.create(null)
                 };
 
-                for (var i = 0; i < list.length; i++) {
-                    if (cb.isStopped && cb.isStopped()) {
-                        summary.stopped = true;
-                        break;
+                async function waitInterPageDelay() {
+                    if (!(cb.isStopped && cb.isStopped()) && delayMs > 0) {
+                        if (customSleepFn) {
+                            await customSleepFn(delayMs);
+                        } else {
+                            await defaultCancellableSleep(delayMs, cb.isStopped);
+                        }
                     }
+                }
 
-                    var rawTitle = list[i];
-                    var analysis = null;
-
-                    try {
-                        analysis = await analyzePage(rawTitle, opts);
-
-                        // Aggregate missingInHindi frequency across analyzed pages
-                        if (Array.isArray(analysis.missingInHindi)) {
-                            for (var m = 0; m < analysis.missingInHindi.length; m++) {
-                                var mTitle = analysis.missingInHindi[m].foreignTitle;
-                                if (mTitle) {
-                                    summary.missingFrequency[mTitle] = (summary.missingFrequency[mTitle] || 0) + 1;
+                async function finalizeAnalyzedItem(rawTitle, idx, analysis, err) {
+                    var activeErr = err || null;
+                    if (!activeErr && analysis) {
+                        try {
+                            if (Array.isArray(analysis.missingInHindi)) {
+                                for (var m = 0; m < analysis.missingInHindi.length; m++) {
+                                    var mTitle = analysis.missingInHindi[m].foreignTitle;
+                                    if (mTitle) {
+                                        summary.missingFrequency[mTitle] = (summary.missingFrequency[mTitle] || 0) + 1;
+                                    }
                                 }
                             }
-                        }
 
-                        if (cb.onPageAnalyzed) {
-                            await cb.onPageAnalyzed(analysis, i);
-                        }
+                            if (cb.onPageAnalyzed) {
+                                await cb.onPageAnalyzed(analysis, idx);
+                            }
 
-                        if (!opts.dryRun && analysis.status === 'ready' && typeof cb.confirmSave === 'function') {
-                            var selection = await cb.confirmSave(analysis);
-                            if (selection && !selection.skip) {
-                                var editRes = await saveAnalyzedPage(analysis, selection);
-                                if (editRes && !editRes.skipped) {
-                                    analysis.saved = true;
-                                    analysis.editResult = editRes;
-                                    summary.edited++;
+                            if (!opts.dryRun && analysis.status === 'ready' && typeof cb.confirmSave === 'function') {
+                                var selection = await cb.confirmSave(analysis);
+                                if (selection && !selection.skip) {
+                                    var editRes = await saveAnalyzedPage(analysis, selection);
+                                    if (editRes && !editRes.skipped) {
+                                        analysis.saved = true;
+                                        analysis.editResult = editRes;
+                                        summary.edited++;
+                                    } else {
+                                        summary.skipped++;
+                                    }
                                 } else {
+                                    analysis.saved = false;
                                     summary.skipped++;
                                 }
                             } else {
-                                analysis.saved = false;
                                 summary.skipped++;
                             }
-                        } else if (opts.dryRun && analysis.status === 'ready') {
-                            summary.skipped++;
-                        } else {
-                            summary.skipped++;
-                        }
 
-                        summary.results.push(analysis);
-                    } catch (err) {
+                            summary.results.push(analysis);
+                        } catch (innerErr) {
+                            activeErr = innerErr;
+                        }
+                    }
+
+                    if (activeErr) {
+                        var errMsg = activeErr && activeErr.message ? activeErr.message : String(activeErr);
+                        if (analysis) {
+                            analysis.status = 'error';
+                            analysis.skipReason = errMsg;
+                            analysis.saved = false;
+                        }
                         summary.errors++;
                         summary.skipped++;
                         var errObj = {
                             title: rawTitle,
-                            canonicalTitle: rawTitle,
+                            canonicalTitle: (analysis && analysis.canonicalTitle) ? analysis.canonicalTitle : rawTitle,
                             status: 'error',
-                            skipReason: err && err.message ? err.message : String(err),
-                            proposedCategories: [],
-                            missingInHindi: []
+                            skipReason: errMsg,
+                            proposedCategories: (analysis && Array.isArray(analysis.proposedCategories)) ? analysis.proposedCategories : [],
+                            missingInHindi: (analysis && Array.isArray(analysis.missingInHindi)) ? analysis.missingInHindi : []
                         };
                         summary.results.push(errObj);
                         if (cb.onLog) {
-                            cb.onLog('त्रुटि (' + rawTitle + '): ' + errObj.skipReason, 'error');
+                            cb.onLog('त्रुटि (' + rawTitle + '): ' + errMsg, 'error');
                         }
                     }
 
@@ -4028,13 +4398,52 @@
                             errors: summary.errors
                         });
                     }
+                }
 
-                    // BUG-20 FIX: Enforce rate-limit delay between ALL pages (including skipped, dry-run, and errored)
-                    if (i < list.length - 1 && !(cb.isStopped && cb.isStopped()) && delayMs > 0) {
-                        if (customSleepFn) {
-                            await customSleepFn(delayMs);
-                        } else {
-                            await defaultCancellableSleep(delayMs, cb.isStopped);
+                for (var i = 0; i < list.length; i += concurrency) {
+                    if (cb.isStopped && cb.isStopped()) {
+                        summary.stopped = true;
+                        break;
+                    }
+
+                    await ensurePrefetchedForIndex(i);
+                    if (cb.isStopped && cb.isStopped()) {
+                        summary.stopped = true;
+                        break;
+                    }
+
+                    if (concurrency === 1) {
+                        var singleTitle = list[i];
+                        var singleAnalysis = null;
+                        var singleErr = null;
+                        try {
+                            singleAnalysis = await analyzePage(singleTitle, pageOpts);
+                        } catch (err) {
+                            singleErr = err;
+                        }
+                        await finalizeAnalyzedItem(singleTitle, i, singleAnalysis, singleErr);
+                        if (i < list.length - 1) {
+                            await waitInterPageDelay();
+                        }
+                    } else {
+                        var chunk = list.slice(i, i + concurrency);
+                        var outcomes = await Promise.all(chunk.map(async function (chunkTitle) {
+                            try {
+                                return { analysis: await analyzePage(chunkTitle, pageOpts), err: null };
+                            } catch (err) {
+                                return { analysis: null, err: err };
+                            }
+                        }));
+                        for (var k = 0; k < outcomes.length; k++) {
+                            var globalIdx = i + k;
+                            await finalizeAnalyzedItem(chunk[k], globalIdx, outcomes[k].analysis, outcomes[k].err);
+                            if (globalIdx < list.length - 1 && delayMs > 0) {
+                                await waitInterPageDelay();
+                                if (cb.isStopped && cb.isStopped()) {
+                                    summary.stopped = true;
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -4174,6 +4583,17 @@
                 '.catsync-chip { display:inline-flex; align-items:center; gap:6px; background:#eaecf0; border:1px solid #c8ccd1; border-radius:12px; padding:2px 8px; font-size:12px; margin:2px; }',
                 '.catsync-helper-grid { display:flex; flex-wrap:wrap; gap:12px; }',
                 '.catsync-helper-card { flex:1 1 310px; min-width:0; background:#f8f9fa; border:1px solid #c8ccd1; border-radius:4px; padding:12px 14px; }',
+                '.catsync-results-wrap { margin-bottom:14px; display:none; background:#fff; border:1px solid #c8ccd1; border-radius:4px; padding:10px 12px; }',
+                '.catsync-results-table { width:100%; border-collapse:collapse; font-size:13px; background:#fff; margin-top:6px; }',
+                '.catsync-results-table th, .catsync-results-table td { border:1px solid #a2a9b1; padding:7px 9px; vertical-align:top; text-align:left; }',
+                '.catsync-results-table th { background:#eaecf0; font-weight:bold; }',
+                '.catsync-diff-row td { background:#fafafa; padding:8px; }',
+                '.catsync-cat-check-list { display:flex; flex-wrap:wrap; gap:4px 8px; margin-top:4px; }',
+                '.catsync-cat-check-item { display:inline-flex; align-items:center; gap:4px; font-size:12px; background:#eaf3ff; border:1px solid #c0d4f7; border-radius:3px; padding:1px 6px; cursor:pointer; }',
+                '.catsync-status-ready { color:#3366cc; font-weight:bold; }',
+                '.catsync-status-saved { color:#14866d; font-weight:bold; }',
+                '.catsync-status-skipped { color:#54595d; font-weight:bold; }',
+                '.catsync-status-error { color:#d33; font-weight:bold; }',
                 '@media (max-width: 640px) {',
                 '  .catsync-container { padding:10px; }',
                 '  .catsync-col-2a, .catsync-col-2b, .catsync-helper-card { flex:1 1 100%; }',
@@ -4355,7 +4775,7 @@
 
             parts.push('<div class="catsync-flex-row" style="align-items:center; gap:8px 16px; font-size:12px; margin-bottom:8px;">');
             parts.push('<label style="cursor:pointer;"><input type="checkbox" id="catsync-auto-prefilter" checked /> स्वतः विकीडेटा छन्नी</label>');
-            parts.push('<label style="cursor:pointer;"><input type="checkbox" id="catsync-dryrun" /> परीक्षण मोड (Dry Run)</label>');
+            parts.push('<label style="cursor:pointer;"><input type="checkbox" id="catsync-dryrun" /> परीक्षण मोड (Dry Run — तीव्र स्कैन व तालिका समीक्षा)</label>');
             parts.push('<label style="cursor:pointer;"><input type="checkbox" id="catsync-auto-trim" checked /> पूर्ण पृष्ठ 2A से हटाएँ</label>');
             parts.push('<label style="cursor:pointer;"><input type="checkbox" id="catsync-remove-uncat" checked /> {{श्रेणीहीन}} हटाएँ</label>');
             parts.push('<label style="cursor:pointer;"><input type="checkbox" id="catsync-defaultsort-auto" checked /> DEFAULTSORT सुझाव</label>');
@@ -4405,6 +4825,27 @@
             parts.push('<button id="catsync-review-save" type="button" class="mw-ui-button mw-ui-progressive" style="font-weight:bold;">सहेजें (पुष्टि करें)</button>');
             parts.push('<button id="catsync-review-skip" type="button" class="mw-ui-button">छोड़ें</button>');
             parts.push('</div>');
+            parts.push('</div>');
+
+            // === श्रेणी समन्वयन विवरण तालिका (DupRefFixer शैली) ===
+            parts.push('<div id="catsync-results-wrap" class="catsync-results-wrap">');
+            parts.push('<div class="catsync-flex-between" style="margin-bottom:6px;">');
+            parts.push('<span style="font-weight:bold; font-size:13px; color:#202122;">श्रेणी समन्वयन विवरण तालिका:</span>');
+            parts.push('<div class="catsync-btn-row" style="gap:6px;">');
+            parts.push('<button id="catsync-save-all-ready-btn" type="button" class="mw-ui-button mw-ui-progressive" style="padding:4px 12px; cursor:pointer; font-size:12px; font-weight:bold; display:none;">सभी तैयार पृष्ठ सहेजें</button>');
+            parts.push('<button id="catsync-clear-done-rows-btn" type="button" class="mw-ui-button" style="padding:3px 9px; cursor:pointer; font-size:12px;" disabled>पूर्ण प्रविष्टियाँ हटाएँ</button>');
+            parts.push('<button id="catsync-clear-table-btn" type="button" class="mw-ui-button" style="padding:3px 9px; cursor:pointer; font-size:12px;" disabled>पूरी तालिका साफ़ करें</button>');
+            parts.push('</div>');
+            parts.push('</div>');
+            parts.push('<table class="wikitable catsync-results-table">');
+            parts.push('<thead><tr>');
+            parts.push('<th style="width:20%;">पृष्ठ शीर्षक</th>');
+            parts.push('<th style="width:45%;">विवरण (प्रस्तावित / जोड़ी गई श्रेणियाँ)</th>');
+            parts.push('<th style="width:13%;">स्थिति</th>');
+            parts.push('<th style="width:22%;">कार्यवाही</th>');
+            parts.push('</tr></thead>');
+            parts.push('<tbody id="catsync-results-tbody"></tbody>');
+            parts.push('</table>');
             parts.push('</div>');
 
             // === प्रणाली लॉग बॉक्स ===
@@ -4542,8 +4983,8 @@
                 return jQuery('#catsync-review-panel');
             }
 
-            function renderSideBySideDiff(diffLines) {
-                var container = jQuery('#catsync-review-diff').empty();
+            function renderDiffInto(containerEl, diffLines) {
+                var container = jQuery(containerEl).empty();
                 var scroll = jQuery('<div>');
                 var table = jQuery('<table>').addClass('catsync-diff-table');
                 var thead = jQuery('<thead>');
@@ -4603,39 +5044,17 @@
                 container.append(scroll);
             }
 
-            function computePreview(analysisResult) {
-                var selectedCats = [];
-                var selectedWikis = [];
-                var wikiSeen = {};
+            function renderSideBySideDiff(diffLines) {
+                renderDiffInto(jQuery('#catsync-review-diff'), diffLines);
+            }
 
-                jQuery('#catsync-review-cats .catsync-cat-checkbox').each(function () {
-                    var cb = jQuery(this);
-                    if (cb.is(':checked')) {
-                        var catTitle = cb.attr('data-title');
-                        var wikiName = cb.attr('data-wiki') || '';
-                        if (catTitle) {
-                            selectedCats.push(catTitle);
-                        }
-                        if (wikiName && !wikiSeen[wikiName]) {
-                            wikiSeen[wikiName] = true;
-                            selectedWikis.push(wikiName);
-                        }
-                    }
-                });
-
-                var existingCount = (analysisResult.existingCategories || []).length;
-                var hasValidCat = (existingCount + selectedCats.length) >= 1;
-                var uncatCheckbox = jQuery('#catsync-review-remove-uncat');
-                var canRemoveUncat = (analysisResult.maintenanceTemplatesFound || []).length > 0 && hasValidCat;
-
-                uncatCheckbox.prop('disabled', !canRemoveUncat);
-                if (!canRemoveUncat) {
-                    uncatCheckbox.prop('checked', false);
-                }
-                var doRemoveUncat = canRemoveUncat && uncatCheckbox.is(':checked');
-                var doHealthFix = jQuery('#catsync-review-apply-health').is(':checked');
-                var doDefaultSort = jQuery('#catsync-review-apply-defaultsort').is(':checked');
-                var defaultSortVal = doDefaultSort ? (jQuery('#catsync-review-defaultsort-val').val() || '').trim() : null;
+            function computeSelectionPreview(analysisResult, selOptions) {
+                var opt = selOptions || {};
+                var selectedCats = Array.isArray(opt.selectedCategories) ? opt.selectedCategories : [];
+                var selectedWikis = Array.isArray(opt.selectedWikis) ? opt.selectedWikis : [];
+                var doRemoveUncat = Boolean(opt.removeMaintenanceTemplates);
+                var doHealthFix = Boolean(opt.applyHealthFixes);
+                var defaultSortVal = opt.defaultSort || null;
 
                 var workingText = analysisResult.originalWikitext || '';
                 var healthFixesApplied = [];
@@ -4679,12 +5098,64 @@
                     ? wikitextMod.computeLineDiff(analysisResult.originalWikitext || '', nextText)
                     : fallbackComputeLineDiff(analysisResult.originalWikitext || '', nextText);
 
-                jQuery('#catsync-review-summary').text(summary);
-                renderSideBySideDiff(diffLines);
-
                 var hasAnyChange = nextText !== (analysisResult.originalWikitext || '') &&
                     (selectedCats.length > 0 || removedTemplates.length > 0 || healthFixesApplied.length > 0 || Boolean(defaultSortVal));
-                jQuery('#catsync-review-save').prop('disabled', !hasAnyChange);
+
+                return {
+                    nextText: nextText,
+                    summary: summary,
+                    diffLines: diffLines,
+                    hasAnyChange: hasAnyChange,
+                    removedTemplates: removedTemplates,
+                    healthFixesApplied: healthFixesApplied
+                };
+            }
+
+            function computePreview(analysisResult) {
+                var selectedCats = [];
+                var selectedWikis = [];
+                var wikiSeen = {};
+
+                jQuery('#catsync-review-cats .catsync-cat-checkbox').each(function () {
+                    var cb = jQuery(this);
+                    if (cb.is(':checked')) {
+                        var catTitle = cb.attr('data-title');
+                        var wikiName = cb.attr('data-wiki') || '';
+                        if (catTitle) {
+                            selectedCats.push(catTitle);
+                        }
+                        if (wikiName && !wikiSeen[wikiName]) {
+                            wikiSeen[wikiName] = true;
+                            selectedWikis.push(wikiName);
+                        }
+                    }
+                });
+
+                var existingCount = (analysisResult.existingCategories || []).length;
+                var hasValidCat = (existingCount + selectedCats.length) >= 1;
+                var uncatCheckbox = jQuery('#catsync-review-remove-uncat');
+                var canRemoveUncat = (analysisResult.maintenanceTemplatesFound || []).length > 0 && hasValidCat;
+
+                uncatCheckbox.prop('disabled', !canRemoveUncat);
+                if (!canRemoveUncat) {
+                    uncatCheckbox.prop('checked', false);
+                }
+                var doRemoveUncat = canRemoveUncat && uncatCheckbox.is(':checked');
+                var doHealthFix = jQuery('#catsync-review-apply-health').is(':checked');
+                var doDefaultSort = jQuery('#catsync-review-apply-defaultsort').is(':checked');
+                var defaultSortVal = doDefaultSort ? (jQuery('#catsync-review-defaultsort-val').val() || '').trim() : null;
+
+                var preview = computeSelectionPreview(analysisResult, {
+                    selectedCategories: selectedCats,
+                    selectedWikis: selectedWikis,
+                    removeMaintenanceTemplates: doRemoveUncat,
+                    applyHealthFixes: doHealthFix,
+                    defaultSort: defaultSortVal || null
+                });
+
+                jQuery('#catsync-review-summary').text(preview.summary);
+                renderSideBySideDiff(preview.diffLines);
+                jQuery('#catsync-review-save').prop('disabled', !preview.hasAnyChange);
 
                 return {
                     selectedCategories: selectedCats,
@@ -4843,7 +5314,9 @@
             return {
                 openReview: openReview,
                 cancelPendingReview: cancelPendingReview,
-                renderSideBySideDiff: renderSideBySideDiff
+                renderSideBySideDiff: renderSideBySideDiff,
+                renderDiffInto: renderDiffInto,
+                computeSelectionPreview: computeSelectionPreview
             };
         }
 
@@ -5539,11 +6012,14 @@
             var isStopRequested = false;
             var activeSleepTimer = null;
             var activeSleepResolve = null;
+            var isBatchSaving = false;
             var processedPagesSet = new Set();
             var plainLogEntries = [];
             var lastBatchResults = [];
             var foreignApiCache = Object.create(null);
             var healthBadgeCount = 0;
+            var lastPreFilterCache = null;
+            var resultsTableMap = Object.create(null);
 
             function abortableSleep(ms) {
                 if (typeof opts.sleepFn === 'function') {
@@ -5851,6 +6327,467 @@
                 for (var i = 0; i < selectors.length; i++) {
                     $(selectors[i]).prop('disabled', disabled);
                 }
+                if (disabled) {
+                    $('#catsync-save-all-ready-btn, #catsync-clear-done-rows-btn, #catsync-clear-table-btn').prop('disabled', true);
+                    $('#catsync-results-tbody .catsync-row-save-btn').prop('disabled', true);
+                } else {
+                    updateResultsTableControls();
+                }
+            }
+
+            function getResultRowKey(title) {
+                var norm = typeof wikitextMod.normalizePageTitle === 'function'
+                    ? wikitextMod.normalizePageTitle(title)
+                    : String(title || '').trim();
+                return norm || String(title || '').trim();
+            }
+
+            function upsertBatchResult(analysis) {
+                if (!analysis) {
+                    return;
+                }
+                var key = getResultRowKey(analysis.canonicalTitle || analysis.title);
+                for (var i = 0; i < lastBatchResults.length; i++) {
+                    var item = lastBatchResults[i];
+                    if (getResultRowKey(item && (item.canonicalTitle || item.title)) === key) {
+                        lastBatchResults[i] = analysis;
+                        return;
+                    }
+                }
+                lastBatchResults.push(analysis);
+            }
+
+            function updateResultsTableControls() {
+                var tbody = $('#catsync-results-tbody');
+                var totalRows = tbody.find('tr.catsync-result-row').length;
+                var doneRows = tbody.find('tr.catsync-result-row[data-done="1"]').length;
+                var readyCount = 0;
+                var busy = isRunning || isBatchSaving;
+
+                var keys = Object.keys(resultsTableMap);
+                for (var i = 0; i < keys.length; i++) {
+                    var entry = resultsTableMap[keys[i]];
+                    if (entry && entry.analysis && entry.analysis.status === 'ready' && !entry.analysis.saved) {
+                        var sel = collectRowSelection(entry);
+                        var hasChange = computeRowHasChange(entry, sel);
+                        if (!busy && !entry.isSaving && hasChange) {
+                            readyCount++;
+                        }
+                        if (entry.tr) {
+                            entry.tr.find('.catsync-row-save-btn').prop('disabled', busy || entry.isSaving || !hasChange);
+                        }
+                    }
+                }
+
+                $('#catsync-results-wrap').toggle(totalRows > 0);
+                $('#catsync-save-all-ready-btn')
+                    .prop('disabled', busy || readyCount === 0)
+                    .toggle(!busy && readyCount > 0);
+                $('#catsync-clear-done-rows-btn').prop('disabled', busy || doneRows === 0);
+                $('#catsync-clear-table-btn').prop('disabled', busy || totalRows === 0);
+            }
+
+            function collectRowSelection(entry) {
+                var selectedCats = [];
+                var selectedWikis = [];
+                var wikiSeen = Object.create(null);
+                var tr = entry && entry.tr;
+
+                if (tr) {
+                    tr.find('.catsync-row-cat-chk:checked').each(function () {
+                        var cb = $(this);
+                        var catTitle = cb.attr('data-title');
+                        var wName = cb.attr('data-wiki') || '';
+                        if (catTitle) {
+                            selectedCats.push(catTitle);
+                        }
+                        if (wName && !wikiSeen[wName]) {
+                            wikiSeen[wName] = true;
+                            selectedWikis.push(wName);
+                        }
+                    });
+                }
+
+                var analysis = entry.analysis || {};
+                var snap = entry.settings || {};
+                var existingCount = (analysis.existingCategories || []).length;
+                var hasValidCat = (existingCount + selectedCats.length) >= 1;
+                var removeMaint = Boolean(
+                    snap.removeUncat &&
+                    hasValidCat &&
+                    Array.isArray(analysis.maintenanceTemplatesFound) &&
+                    analysis.maintenanceTemplatesFound.length > 0
+                );
+                var dsInfo = analysis.defaultSort || {};
+                var dsVal = (snap.defaultSortAuto && dsInfo.suggested && !dsInfo.existing)
+                    ? dsInfo.suggested
+                    : null;
+
+                return {
+                    confirmed: true,
+                    skip: false,
+                    selectedCategories: selectedCats,
+                    selectedWikis: selectedWikis,
+                    removeMaintenanceTemplates: removeMaint,
+                    applyHealthFixes: false,
+                    defaultSort: dsVal,
+                    minor: Boolean(snap.minor)
+                };
+            }
+
+            function computeRowHasChange(entry, sel) {
+                if (!entry || !entry.analysis) {
+                    return false;
+                }
+                if (typeof diffPanel.computeSelectionPreview === 'function') {
+                    var preview = diffPanel.computeSelectionPreview(entry.analysis, sel);
+                    return Boolean(preview && preview.hasAnyChange);
+                }
+                return sel.selectedCategories.length > 0 || sel.removeMaintenanceTemplates || Boolean(sel.defaultSort);
+            }
+
+            function renderInlineDiffContents(entry) {
+                if (!entry || !entry.diffTr) {
+                    return;
+                }
+                var analysis = entry.analysis;
+                var sel = (analysis.saved && analysis.savedSelection)
+                    ? analysis.savedSelection
+                    : (analysis.saved && Array.isArray(analysis.savedCategories)
+                        ? Object.assign(collectRowSelection(entry), { selectedCategories: analysis.savedCategories })
+                        : collectRowSelection(entry));
+
+                var summaryText = analysis.editSummary || '';
+                var diffLines = analysis.diffLines || [];
+                if (typeof diffPanel.computeSelectionPreview === 'function') {
+                    var preview = diffPanel.computeSelectionPreview(analysis, sel);
+                    summaryText = preview.summary;
+                    diffLines = preview.diffLines;
+                }
+
+                var td = entry.diffTr.find('td').empty();
+                var sumBar = $('<div>').css({ fontSize: '12px', marginBottom: '6px' });
+                sumBar.append($('<strong>').text('संपादन सारांश: '));
+                sumBar.append($('<code>').text(summaryText || '—'));
+                td.append(sumBar);
+
+                var diffWrap = $('<div>').addClass('catsync-diff-scroll').css('maxHeight', '260px');
+                if (typeof diffPanel.renderDiffInto === 'function') {
+                    diffPanel.renderDiffInto(diffWrap, diffLines);
+                } else {
+                    diffWrap.text(summaryText || 'पूर्वावलोकन उपलब्ध नहीं');
+                }
+                td.append(diffWrap);
+            }
+
+            function removeTableRowEntry(rowKey) {
+                var entry = resultsTableMap[rowKey];
+                if (!entry) {
+                    return;
+                }
+                if (entry.diffTr) {
+                    entry.diffTr.remove();
+                    entry.diffTr = null;
+                }
+                if (entry.tr) {
+                    entry.tr.remove();
+                }
+                delete resultsTableMap[rowKey];
+                updateResultsTableControls();
+            }
+
+            async function saveTableRow(rowKey) {
+                var entry = resultsTableMap[rowKey];
+                if (!entry || entry.isSaving || !entry.analysis || entry.analysis.saved) {
+                    return false;
+                }
+                if (!syncEngine || typeof syncEngine.saveAnalyzedPage !== 'function') {
+                    notify('Save इंजन उपलब्ध नहीं है।', 'error');
+                    return false;
+                }
+
+                var sel = collectRowSelection(entry);
+                if (!computeRowHasChange(entry, sel)) {
+                    notify('सहेजने हेतु कम से कम एक श्रेणी या सुधार चुनें।', 'warn');
+                    return false;
+                }
+
+                entry.isSaving = true;
+                var saveBtn = entry.tr.find('.catsync-row-save-btn');
+                saveBtn.prop('disabled', true).text('सहेजा जा रहा है...');
+
+                try {
+                    var editRes = await syncEngine.saveAnalyzedPage(entry.analysis, sel);
+                    if (!editRes || editRes.skipped) {
+                        notify('कोई परिवर्तन नहीं मिला; संपादन छोड़ा गया।', 'warn');
+                        entry.isSaving = false;
+                        updateResultsTableControls();
+                        return false;
+                    }
+
+                    entry.analysis.saved = true;
+                    entry.analysis.editResult = editRes;
+                    entry.analysis.savedCategories = sel.selectedCategories.slice();
+                    entry.analysis.savedSelection = Object.assign({}, sel);
+                    if (typeof diffPanel.computeSelectionPreview === 'function') {
+                        var pv = diffPanel.computeSelectionPreview(entry.analysis, sel);
+                        entry.analysis.editSummary = pv.summary;
+                        entry.analysis.diffLines = pv.diffLines;
+                    }
+                    upsertBatchResult(entry.analysis);
+
+                    var editedTitle = entry.analysis.canonicalTitle || entry.analysis.title;
+                    var diffUrl = mwObj.util && typeof mwObj.util.getUrl === 'function'
+                        ? mwObj.util.getUrl(editedTitle, { diff: 'cur', oldid: 'prev' })
+                        : '#';
+                    logMsg(null, '#14866d', {
+                        prefix: 'तालिका से संपादित (',
+                        link: { href: diffUrl, label: 'अंतर देखें' },
+                        suffix: '): ' + editedTitle + ' (' + sel.selectedCategories.length + ' श्रेणियाँ)'
+                    });
+
+                    if ($('#catsync-stats').is(':visible')) {
+                        var curEdited = parseInt($('#stat-edited').text(), 10) || 0;
+                        $('#stat-edited').text(curEdited + 1);
+                    }
+
+                    markAsProcessed(editedTitle);
+                    upsertResultRow(entry.analysis, entry.settings);
+                    return true;
+                } catch (err) {
+                    var errMsg = err && err.message ? err.message : String(err);
+                    entry.isSaving = false;
+                    saveBtn.text('संशोधन सहेजें');
+                    entry.tr.find('.catsync-row-status')
+                        .attr('class', 'catsync-row-status catsync-status-error')
+                        .text('त्रुटि: ' + errMsg);
+                    logMsg('तालिका संपादन त्रुटि (' + (entry.analysis.canonicalTitle || rowKey) + '): ' + errMsg, '#d33', { bold: true });
+                    notify('संपादन त्रुटि: ' + errMsg, 'error');
+                    updateResultsTableControls();
+                    return false;
+                }
+            }
+
+            function upsertResultRow(analysis, runSettings) {
+                if (!analysis) {
+                    return;
+                }
+                var tbody = $('#catsync-results-tbody');
+                if (tbody.length === 0) {
+                    return;
+                }
+
+                var pageTitle = analysis.canonicalTitle || analysis.title || '';
+                var rowKey = getResultRowKey(pageTitle);
+                var existingEntry = resultsTableMap[rowKey];
+                var settingsSnap = runSettings || (existingEntry && existingEntry.settings) || readSettingsFromDom();
+
+                if (existingEntry && existingEntry.diffTr) {
+                    existingEntry.diffTr.remove();
+                    existingEntry.diffTr = null;
+                }
+
+                var isSaved = Boolean(analysis.saved);
+                var effectiveStatus = isSaved ? 'saved' : (analysis.status || 'skipped');
+                var isDone = isSaved || effectiveStatus === 'skipped' || effectiveStatus === 'blocked' || effectiveStatus === 'error';
+
+                var tr = $('<tr>')
+                    .addClass('catsync-result-row')
+                    .attr({
+                        'data-key': rowKey,
+                        'data-status': effectiveStatus,
+                        'data-done': isDone ? '1' : '0'
+                    });
+
+                // Col 1: Page Title + QID
+                var pageUrl = mwObj.util && typeof mwObj.util.getUrl === 'function' ? mwObj.util.getUrl(pageTitle) : '#';
+                var tdTitle = $('<td>');
+                tdTitle.append(
+                    $('<a>')
+                        .attr({ href: pageUrl, target: '_blank', rel: 'noopener noreferrer' })
+                        .css('fontWeight', 'bold')
+                        .text(pageTitle)
+                );
+                if (analysis.qid) {
+                    tdTitle.append($('<div>').css({ fontSize: '11px', color: '#54595d', marginTop: '2px' }).text(analysis.qid));
+                }
+
+                // Col 2: Details (interactive category checkboxes or result details)
+                var tdDetails = $('<td>');
+                var proposed = Array.isArray(analysis.proposedCategories) ? analysis.proposedCategories : [];
+
+                if (isSaved) {
+                    var savedCats = Array.isArray(analysis.savedCategories)
+                        ? analysis.savedCategories
+                        : proposed.map(function (c) { return c.title; });
+                    var savedWrap = $('<div>').css({ color: '#14866d', fontWeight: 'bold', marginBottom: '4px' })
+                        .text('जोड़ी गई श्रेणियाँ (' + savedCats.length + '):');
+                    tdDetails.append(savedWrap);
+                    if (savedCats.length > 0) {
+                        tdDetails.append($('<div>').css('fontSize', '12px').text(savedCats.join(' | ')));
+                    }
+                    var wikiDiffUrl = mwObj.util && typeof mwObj.util.getUrl === 'function'
+                        ? mwObj.util.getUrl(pageTitle, { diff: 'cur', oldid: 'prev' })
+                        : '#';
+                    tdDetails.append(
+                        $('<a>')
+                            .attr({ href: wikiDiffUrl, target: '_blank', rel: 'noopener noreferrer' })
+                            .css({ display: 'inline-block', fontSize: '12px', marginTop: '4px' })
+                            .text('विकि पर अंतर देखें ↗')
+                    );
+                } else if (effectiveStatus === 'ready') {
+                    if (proposed.length > 0) {
+                        var catListWrap = $('<div>').addClass('catsync-cat-check-list');
+                        for (var c = 0; c < proposed.length; c++) {
+                            var item = proposed[c];
+                            var lbl = $('<label>').addClass('catsync-cat-check-item');
+                            var chk = $('<input>')
+                                .attr({
+                                    type: 'checkbox',
+                                    'data-title': item.title,
+                                    'data-wiki': item.sourceWiki || ''
+                                })
+                                .addClass('catsync-row-cat-chk')
+                                .prop('checked', item.selected !== false);
+                            lbl.append(chk).append($('<span>').text(item.title));
+                            if (item.sourceWiki) {
+                                lbl.append($('<span>').css({ color: '#54595d', fontSize: '11px' }).text('(' + item.sourceWiki + ')'));
+                            }
+                            catListWrap.append(lbl);
+                        }
+                        tdDetails.append(catListWrap);
+                    } else {
+                        tdDetails.append($('<div>').css({ fontSize: '12px', color: '#54595d' }).text('श्रेणी जोड़ के बिना केवल रखरखाव/स्वास्थ्य सुधार प्रस्तावित।'));
+                    }
+
+                    var extras = [];
+                    if (settingsSnap.removeUncat && Array.isArray(analysis.maintenanceTemplatesFound) && analysis.maintenanceTemplatesFound.length > 0) {
+                        extras.push('हटने वाला साँचा: ' + analysis.maintenanceTemplatesFound.join(', '));
+                    }
+                    if (settingsSnap.defaultSortAuto && analysis.defaultSort && analysis.defaultSort.suggested && !analysis.defaultSort.existing) {
+                        extras.push('DEFAULTSORT: ' + analysis.defaultSort.suggested);
+                    }
+                    if (Array.isArray(analysis.missingInHindi) && analysis.missingInHindi.length > 0) {
+                        extras.push('हिंदी में अनुपलब्ध: ' + analysis.missingInHindi.length);
+                    }
+                    if (extras.length > 0) {
+                        tdDetails.append($('<div>').css({ fontSize: '11px', color: '#54595d', marginTop: '4px' }).text(extras.join(' | ')));
+                    }
+                    if (Array.isArray(analysis.warnings) && analysis.warnings.length > 0) {
+                        tdDetails.append($('<div>').css({ fontSize: '11px', color: '#ac6600', marginTop: '2px' }).text('चेतावनी: ' + analysis.warnings.join('; ')));
+                    }
+                } else {
+                    tdDetails.append($('<div>').css('color', effectiveStatus === 'error' ? '#d33' : '#54595d').text(analysis.skipReason || 'लागू नहीं'));
+                    var existCount = Array.isArray(analysis.existingCategories) ? analysis.existingCategories.length : 0;
+                    var missCount = Array.isArray(analysis.missingInHindi) ? analysis.missingInHindi.length : 0;
+                    if (existCount > 0 || missCount > 0) {
+                        tdDetails.append(
+                            $('<div>')
+                                .css({ fontSize: '11px', color: '#72777d', marginTop: '3px' })
+                                .text('मौजूदा श्रेणियाँ: ' + existCount + (missCount > 0 ? ' | हिंदी में अनुपलब्ध: ' + missCount : ''))
+                        );
+                    }
+                }
+
+                // Col 3: Status
+                var statusClass = 'catsync-status-skipped';
+                var statusLabel = 'छोड़ा गया';
+                if (effectiveStatus === 'saved') {
+                    statusClass = 'catsync-status-saved';
+                    statusLabel = 'पूर्ण / सहेजा गया';
+                } else if (effectiveStatus === 'ready') {
+                    statusClass = 'catsync-status-ready';
+                    statusLabel = settingsSnap.dryRun ? 'परीक्षित (तैयार)' : 'सहेजने हेतु तैयार';
+                } else if (effectiveStatus === 'blocked') {
+                    statusClass = 'catsync-status-error';
+                    statusLabel = 'निषिद्ध';
+                } else if (effectiveStatus === 'error') {
+                    statusClass = 'catsync-status-error';
+                    statusLabel = 'त्रुटि';
+                }
+                var tdStatus = $('<td>').append($('<span>').addClass('catsync-row-status ' + statusClass).text(statusLabel));
+
+                // Col 4: Actions
+                var tdActions = $('<td>');
+                var actWrap = $('<div>').addClass('catsync-btn-row').css('gap', '4px');
+
+                if (effectiveStatus === 'ready' && !isSaved) {
+                    actWrap.append(
+                        $('<button>')
+                            .attr('type', 'button')
+                            .addClass('mw-ui-button mw-ui-progressive catsync-row-save-btn')
+                            .css({ padding: '3px 8px', fontSize: '11px', cursor: 'pointer', fontWeight: 'bold' })
+                            .text('संशोधन सहेजें')
+                    );
+                }
+                if (effectiveStatus === 'ready' || isSaved) {
+                    actWrap.append(
+                        $('<button>')
+                            .attr('type', 'button')
+                            .addClass('mw-ui-button catsync-row-diff-btn')
+                            .css({ padding: '3px 8px', fontSize: '11px', cursor: 'pointer' })
+                            .text('अंतर देखें')
+                    );
+                }
+                actWrap.append(
+                    $('<button>')
+                        .attr('type', 'button')
+                        .addClass('mw-ui-button catsync-row-remove-btn')
+                        .css({ padding: '3px 8px', fontSize: '11px', cursor: 'pointer' })
+                        .text('हटाएँ')
+                );
+                tdActions.append(actWrap);
+
+                tr.append(tdTitle, tdDetails, tdStatus, tdActions);
+
+                var entryObj = {
+                    key: rowKey,
+                    tr: tr,
+                    diffTr: null,
+                    analysis: analysis,
+                    settings: settingsSnap,
+                    isSaving: false
+                };
+                resultsTableMap[rowKey] = entryObj;
+
+                if (existingEntry && existingEntry.tr && existingEntry.tr.parent().length > 0) {
+                    existingEntry.tr.replaceWith(tr);
+                } else {
+                    tbody.append(tr);
+                }
+
+                // Bind row interactions
+                tr.on('change', '.catsync-row-cat-chk', function () {
+                    if (entryObj.diffTr) {
+                        renderInlineDiffContents(entryObj);
+                    }
+                    updateResultsTableControls();
+                });
+
+                tr.find('.catsync-row-diff-btn').on('click', function () {
+                    var btn = $(this);
+                    if (entryObj.diffTr) {
+                        entryObj.diffTr.remove();
+                        entryObj.diffTr = null;
+                        btn.text('अंतर देखें');
+                        return;
+                    }
+                    var diffRow = $('<tr>').addClass('catsync-diff-row').append($('<td>').attr('colspan', '4'));
+                    entryObj.diffTr = diffRow;
+                    tr.after(diffRow);
+                    renderInlineDiffContents(entryObj);
+                    btn.text('अंतर छिपाएँ');
+                });
+
+                tr.find('.catsync-row-save-btn').on('click', function () {
+                    saveTableRow(rowKey);
+                });
+
+                tr.find('.catsync-row-remove-btn').on('click', function () {
+                    removeTableRowEntry(rowKey);
+                });
+
+                updateResultsTableControls();
             }
 
             function getUsername() {
@@ -6147,6 +7084,10 @@
                 var newlyRejected = Array.isArray(preRes.rejected)
                     ? preRes.rejected.map(function (r) { return r.title + ' [' + r.reason + ']'; })
                     : [];
+                lastPreFilterCache = {
+                    siteFilter: preRes.siteFilter || (settings.wikiMode === 'enonly' ? 'enwiki' : (settings.enabledSites || []).join('|')),
+                    entitiesByQid: preRes.entitiesByQid || {}
+                };
 
                 var existingRejected = getLines('#catsync-rejected');
                 $('#catsync-input').val(validList.join('\n'));
@@ -6191,9 +7132,84 @@
                 $('#stat-bar').css('width', pct + '%');
             }
 
+            $('#catsync-clear-done-rows-btn').on('click', function () {
+                if (isRunning || isBatchSaving) {
+                    return;
+                }
+                var keys = Object.keys(resultsTableMap);
+                for (var i = 0; i < keys.length; i++) {
+                    var entry = resultsTableMap[keys[i]];
+                    if (entry && entry.tr && entry.tr.attr('data-done') === '1') {
+                        removeTableRowEntry(keys[i]);
+                    }
+                }
+                updateResultsTableControls();
+            });
+
+            $('#catsync-clear-table-btn').on('click', function () {
+                if (isRunning || isBatchSaving) {
+                    return;
+                }
+                $('#catsync-results-tbody').empty();
+                resultsTableMap = Object.create(null);
+                updateResultsTableControls();
+            });
+
+            $('#catsync-save-all-ready-btn').on('click', async function () {
+                if (isRunning || isBatchSaving) {
+                    return;
+                }
+                var readyKeys = [];
+                $('#catsync-results-tbody tr.catsync-result-row[data-status="ready"]').each(function () {
+                    var k = $(this).attr('data-key');
+                    var ent = resultsTableMap[k];
+                    if (ent && ent.analysis && !ent.analysis.saved && computeRowHasChange(ent, collectRowSelection(ent))) {
+                        readyKeys.push(k);
+                    }
+                });
+                if (readyKeys.length === 0) {
+                    notify('सहेजने हेतु कोई तैयार पृष्ठ उपलब्ध नहीं है।', 'warn');
+                    return;
+                }
+
+                var settings = readSettingsFromDom();
+                var delaySec = (isNaN(settings.delaySec) || settings.delaySec < 1) ? 3 : settings.delaySec;
+                var stopBtn = $('#catsync-stop');
+
+                isBatchSaving = true;
+                isStopRequested = false;
+                setMutatingControlsDisabled(true);
+                stopBtn.show().prop('disabled', false).text('प्रक्रिया रोकें');
+                logMsg('विवरण तालिका से ' + readyKeys.length + ' तैयार पृष्ठ क्रमशः सहेजे जा रहे हैं...', '#3366cc', { bold: true });
+
+                var savedCount = 0;
+                try {
+                    for (var i = 0; i < readyKeys.length; i++) {
+                        if (isStopRequested) {
+                            logMsg('उपयोगकर्ता द्वारा तालिका सहेजने की प्रक्रिया रोकी गई।', '#d33', { bold: true });
+                            break;
+                        }
+                        var ok = await saveTableRow(readyKeys[i]);
+                        if (ok) {
+                            savedCount++;
+                        }
+                        if (i < readyKeys.length - 1 && !isStopRequested && delaySec > 0) {
+                            await abortableSleep(delaySec * 1000);
+                        }
+                    }
+                    notify('तालिका सहेजना पूर्ण: ' + savedCount + '/' + readyKeys.length + ' पृष्ठ संपादित हुए।', savedCount > 0 ? 'success' : 'warn');
+                    persistSession();
+                } finally {
+                    isBatchSaving = false;
+                    abortActiveSleep();
+                    setMutatingControlsDisabled(false);
+                    stopBtn.hide().prop('disabled', false).text('प्रक्रिया रोकें');
+                }
+            });
+
             // Main Start Handler (BUG-14 & BUG-27 fixed: re-entrancy guard + full try/catch/finally)
             $('#catsync-start').on('click', async function () {
-                if (isRunning) {
+                if (isRunning || isBatchSaving) {
                     return;
                 }
                 isRunning = true;
@@ -6235,19 +7251,33 @@
 
                     $('#catsync-stats').show();
                     updateStatsUI({ total: rawList.length, done: 0, edited: 0, skipped: 0 });
-                    logMsg('कुल ' + rawList.length + ' योग्य पृष्ठों पर श्रेणी समन्वयन प्रारंभ किया जा रहा है (समयांतराल: ' + settings.delaySec + ' सेकंड)...', '#3366cc', { bold: true });
+
+                    var scanDelaySec = settings.dryRun ? 0 : settings.delaySec;
+                    var scanConcurrency = settings.dryRun ? 4 : 1;
+                    var activeSiteFilter = settings.wikiMode === 'enonly' ? 'enwiki' : (settings.enabledSites || []).join('|');
+                    var wdHintCache = (lastPreFilterCache && lastPreFilterCache.siteFilter === activeSiteFilter)
+                        ? { siteFilter: lastPreFilterCache.siteFilter, map: lastPreFilterCache.entitiesByQid }
+                        : null;
+
+                    if (settings.dryRun) {
+                        logMsg('परीक्षण मोड (Dry Run): कुल ' + rawList.length + ' पृष्ठों का बिना संपादन तीव्र स्कैन प्रारंभ किया जा रहा है (तालिका में अंतर देखकर सहेज सकते हैं)...', '#3366cc', { bold: true });
+                    } else {
+                        logMsg('कुल ' + rawList.length + ' योग्य पृष्ठों पर श्रेणी समन्वयन प्रारंभ किया जा रहा है (समयांतराल: ' + settings.delaySec + ' सेकंड)...', '#3366cc', { bold: true });
+                    }
 
                     var lastAnalyzedRef = null;
                     var batchSummary = await syncEngine.runBatch(rawList, {
                         wikiMode: settings.wikiMode,
                         enabledSites: settings.enabledSites,
-                        delaySec: settings.delaySec,
+                        delaySec: scanDelaySec,
+                        concurrency: scanConcurrency,
                         dryRun: settings.dryRun,
                         minor: settings.minor,
                         removeMaintenanceTemplates: settings.removeUncat,
                         applyDefaultSort: settings.defaultSortAuto,
                         customBlacklist: helperPanels.getBlacklist(),
-                        scriptUser: getUsername() || 'AutoCategorySync'
+                        scriptUser: getUsername() || 'AutoCategorySync',
+                        wdEntityCache: wdHintCache
                     }, {
                         isStopped: function () {
                             return isStopRequested;
@@ -6284,6 +7314,8 @@
                                 updateHelpersBadge();
                             }
 
+                            upsertResultRow(analysis, settings);
+
                             if (analysis.status === 'skipped' || analysis.status === 'blocked') {
                                 logMsg('छोड़ा गया: ' + (analysis.skipReason || 'लागू नहीं'), '#ac6600');
                                 if (analysis.skipReason && /अनुपस्थित|QID|कड़ी अनुपलब्ध/.test(analysis.skipReason)) {
@@ -6291,8 +7323,10 @@
                                 }
                                 markAsProcessed(pTitle);
                             } else if (settings.dryRun && analysis.status === 'ready') {
-                                logMsg('[परीक्षण मोड] संभावित संपादन सारांश: ' + (analysis.editSummary || ''), '#14866d');
-                                markAsProcessed(pTitle);
+                                var propTitles = Array.isArray(analysis.proposedCategories)
+                                    ? analysis.proposedCategories.map(function (c) { return c.title; })
+                                    : [];
+                                logMsg('[परीक्षण मोड] प्रस्तावित श्रेणियाँ (' + propTitles.length + '): ' + (propTitles.join(', ') || 'कोई नहीं') + ' | सारांश: ' + (analysis.editSummary || ''), '#14866d');
                             }
                         },
                         confirmSave: async function (analysis) {
@@ -6306,6 +7340,7 @@
                                 logMsg('उपयोगकर्ता समीक्षा द्वारा छोड़ा गया: ' + (analysis.canonicalTitle || analysis.title), '#ac6600');
                                 return { skip: true };
                             }
+                            analysis.savedCategories = Array.isArray(selection.selectedCategories) ? selection.selectedCategories.slice() : [];
                             return selection;
                         },
                         onProgress: function (progress) {
@@ -6319,8 +7354,14 @@
                                     link: { href: diffUrl, label: 'अंतर देखें' },
                                     suffix: '): ' + editedTitle
                                 });
+                                upsertResultRow(lastAnalyzedRef, settings);
                                 markAsProcessed(editedTitle);
+                            } else if (lastAnalyzedRef && lastAnalyzedRef.status === 'error') {
+                                upsertResultRow(lastAnalyzedRef, settings);
                             } else if (lastAnalyzedRef && lastAnalyzedRef.status === 'ready' && !settings.dryRun && lastAnalyzedRef.saved === false) {
+                                lastAnalyzedRef.status = 'skipped';
+                                lastAnalyzedRef.skipReason = 'उपयोगकर्ता समीक्षा द्वारा छोड़ा गया';
+                                upsertResultRow(lastAnalyzedRef, settings);
                                 markAsProcessed(lastAnalyzedRef.canonicalTitle || lastAnalyzedRef.title);
                             }
                             lastAnalyzedRef = null;

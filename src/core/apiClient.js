@@ -146,6 +146,8 @@ function createApiClient(options) {
     var defaultMaxlag = opts.maxlag !== undefined ? opts.maxlag : config.DEFAULT_MAXLAG;
 
     var defaultCatCache = new Map();
+    var catMetaCache = new Map();
+    var qidToCatCacheKeys = new Map();
     var wdqsReadBypassUntil = 0;
 
     async function callWithRetry(api, methodName, params) {
@@ -361,24 +363,29 @@ function createApiClient(options) {
         };
     }
 
-    async function fetchCategoryMetadataBatch(catTitles) {
+    async function fetchCategoryMetadataBatch(catTitles, useCache) {
         var result = Object.create(null);
         if (!Array.isArray(catTitles) || catTitles.length === 0) {
             return result;
         }
 
-        var unique = [];
+        var enableCache = useCache !== false;
+        var uncached = [];
         var seen = Object.create(null);
         for (var i = 0; i < catTitles.length; i++) {
             var norm = categoryFilter.normalizeCategoryTitle(catTitles[i]);
             if (norm && !Object.prototype.hasOwnProperty.call(seen, norm)) {
                 seen[norm] = true;
-                unique.push(norm);
+                if (enableCache && catMetaCache.has(norm)) {
+                    result[norm] = catMetaCache.get(norm);
+                } else {
+                    uncached.push(norm);
+                }
             }
         }
 
-        for (var b = 0; b < unique.length; b += config.BATCH_SIZE) {
-            var batch = unique.slice(b, b + config.BATCH_SIZE);
+        for (var b = 0; b < uncached.length; b += config.BATCH_SIZE) {
+            var batch = uncached.slice(b, b + config.BATCH_SIZE);
             var reqParams = {
                 action: 'query',
                 titles: batch,
@@ -503,6 +510,19 @@ function createApiClient(options) {
                     };
                 } else if (resolvedMeta) {
                     result[reqTitle] = resolvedMeta;
+                }
+                if (enableCache && result[reqTitle]) {
+                    catMetaCache.set(reqTitle, result[reqTitle]);
+                }
+            }
+
+            if (enableCache) {
+                var metaCanonicalKeys = Object.keys(result);
+                for (var mk = 0; mk < metaCanonicalKeys.length; mk++) {
+                    var cKey = metaCanonicalKeys[mk];
+                    if (result[cKey] && !catMetaCache.has(cKey)) {
+                        catMetaCache.set(cKey, result[cKey]);
+                    }
                 }
             }
         }
@@ -729,6 +749,15 @@ function createApiClient(options) {
                 if (normMap[srcTitle]) {
                     mappedByNormSource[normMap[srcTitle]] = entry;
                 }
+                if (ent.id && activeCache === defaultCatCache) {
+                    if (!qidToCatCacheKeys.has(ent.id)) {
+                        qidToCatCacheKeys.set(ent.id, new Set());
+                    }
+                    qidToCatCacheKeys.get(ent.id).add(site + '|' + srcTitle);
+                    if (normMap[srcTitle]) {
+                        qidToCatCacheKeys.get(ent.id).add(site + '|' + normMap[srcTitle]);
+                    }
+                }
             }
 
             for (var u = 0; u < batch.length; u++) {
@@ -754,6 +783,68 @@ function createApiClient(options) {
         }
 
         return results;
+    }
+
+    function extractOrderedPagesFromQuery(queryObj, batch) {
+        var pagesObj = (queryObj && queryObj.pages) ? queryObj.pages : {};
+        var normMap = Object.create(null);
+        var redirMap = Object.create(null);
+        if (Array.isArray(queryObj && queryObj.normalized)) {
+            for (var nm = 0; nm < queryObj.normalized.length; nm++) {
+                if (queryObj.normalized[nm] && queryObj.normalized[nm].from && queryObj.normalized[nm].to) {
+                    normMap[queryObj.normalized[nm].from] = queryObj.normalized[nm].to;
+                }
+            }
+        }
+        if (Array.isArray(queryObj && queryObj.redirects)) {
+            for (var rd = 0; rd < queryObj.redirects.length; rd++) {
+                if (queryObj.redirects[rd] && queryObj.redirects[rd].from && queryObj.redirects[rd].to) {
+                    redirMap[queryObj.redirects[rd].from] = queryObj.redirects[rd].to;
+                }
+            }
+        }
+
+        var pageByTitle = Object.create(null);
+        var pageKeys = Object.keys(pagesObj);
+        for (var pk = 0; pk < pageKeys.length; pk++) {
+            var rawPg = pagesObj[pageKeys[pk]];
+            if (rawPg && rawPg.title) {
+                pageByTitle[rawPg.title] = rawPg;
+            }
+        }
+
+        // Preserve user's batch input order instead of sorting by numeric pageid
+        var orderedPages = [];
+        var seenPageSet = new Set();
+        var batchToFinalTitle = Object.create(null);
+        for (var bi = 0; bi < batch.length; bi++) {
+            var currName = batch[bi];
+            for (var hop = 0; hop < 5; hop++) {
+                var nextName = normMap[currName] || redirMap[currName];
+                if (!nextName || nextName === currName) {
+                    break;
+                }
+                currName = nextName;
+            }
+            var matchedPg = pageByTitle[currName] || pageByTitle[batch[bi]] || null;
+            if (matchedPg) {
+                if (matchedPg.title) {
+                    batchToFinalTitle[batch[bi]] = matchedPg.title;
+                }
+                if (!seenPageSet.has(matchedPg)) {
+                    seenPageSet.add(matchedPg);
+                    orderedPages.push(matchedPg);
+                }
+            }
+        }
+        for (var fk = 0; fk < pageKeys.length; fk++) {
+            var fallbackPg = pagesObj[pageKeys[fk]];
+            if (fallbackPg && !seenPageSet.has(fallbackPg)) {
+                seenPageSet.add(fallbackPg);
+                orderedPages.push(fallbackPg);
+            }
+        }
+        return { orderedPages: orderedPages, batchToFinalTitle: batchToFinalTitle };
     }
 
     async function executeBatchPreFilter(titles, options) {
@@ -782,6 +873,7 @@ function createApiClient(options) {
         var seenValid = Object.create(null);
         var rejected = [];
         var titleToQid = Object.create(null);
+        var entitiesByQid = Object.create(null);
         var siteFilter = enabledSites.join('|');
 
         for (var b = 0; b < dedupInput.length; b += config.BATCH_SIZE) {
@@ -794,62 +886,8 @@ function createApiClient(options) {
                 redirects: 1
             });
 
-            var queryObj = (hiData && hiData.query) ? hiData.query : {};
-            var pagesObj = queryObj.pages || {};
-            var normMap = Object.create(null);
-            var redirMap = Object.create(null);
-            if (Array.isArray(queryObj.normalized)) {
-                for (var nm = 0; nm < queryObj.normalized.length; nm++) {
-                    if (queryObj.normalized[nm] && queryObj.normalized[nm].from && queryObj.normalized[nm].to) {
-                        normMap[queryObj.normalized[nm].from] = queryObj.normalized[nm].to;
-                    }
-                }
-            }
-            if (Array.isArray(queryObj.redirects)) {
-                for (var rd = 0; rd < queryObj.redirects.length; rd++) {
-                    if (queryObj.redirects[rd] && queryObj.redirects[rd].from && queryObj.redirects[rd].to) {
-                        redirMap[queryObj.redirects[rd].from] = queryObj.redirects[rd].to;
-                    }
-                }
-            }
-
-            var pageByTitle = Object.create(null);
-            var pageKeys = Object.keys(pagesObj);
-            for (var pk = 0; pk < pageKeys.length; pk++) {
-                var rawPg = pagesObj[pageKeys[pk]];
-                if (!rawPg) {
-                    continue;
-                }
-                if (rawPg.title) {
-                    pageByTitle[rawPg.title] = rawPg;
-                }
-            }
-
-            // Preserve user's batch input order instead of sorting by numeric pageid
-            var orderedPages = [];
-            var seenPageSet = new Set();
-            for (var bi = 0; bi < batch.length; bi++) {
-                var currName = batch[bi];
-                for (var hop = 0; hop < 5; hop++) {
-                    var nextName = normMap[currName] || redirMap[currName];
-                    if (!nextName || nextName === currName) {
-                        break;
-                    }
-                    currName = nextName;
-                }
-                var matchedPg = pageByTitle[currName] || pageByTitle[batch[bi]] || null;
-                if (matchedPg && !seenPageSet.has(matchedPg)) {
-                    seenPageSet.add(matchedPg);
-                    orderedPages.push(matchedPg);
-                }
-            }
-            for (var fk = 0; fk < pageKeys.length; fk++) {
-                var fallbackPg = pagesObj[pageKeys[fk]];
-                if (fallbackPg && !seenPageSet.has(fallbackPg)) {
-                    seenPageSet.add(fallbackPg);
-                    orderedPages.push(fallbackPg);
-                }
-            }
+            var extracted = extractOrderedPagesFromQuery(hiData && hiData.query, batch);
+            var orderedPages = extracted.orderedPages;
 
             // Preserve ordered candidate list + qid -> Set<title> (no overwrite or duplication)
             var qidToTitles = new Map();
@@ -892,6 +930,12 @@ function createApiClient(options) {
                 for (var qIdx = 0; qIdx < qidList.length; qIdx++) {
                     var currQid = qidList[qIdx];
                     var ent = resolvedEntities[currQid];
+                    if (ent) {
+                        entitiesByQid[currQid] = ent;
+                        if (ent.id && ent.id !== currQid) {
+                            entitiesByQid[ent.id] = ent;
+                        }
+                    }
                     var sitelinks = (ent && ent.sitelinks) ? ent.sitelinks : {};
                     var hasValidLink = false;
 
@@ -929,7 +973,104 @@ function createApiClient(options) {
         return {
             valid: valid,
             rejected: rejected,
-            titleToQid: titleToQid
+            titleToQid: titleToQid,
+            entitiesByQid: entitiesByQid,
+            siteFilter: siteFilter
+        };
+    }
+
+    async function prefetchBatchContext(titles, siteFilter, hintEntities) {
+        var list = Array.isArray(titles)
+            ? titles.map(wikitextMod.normalizePageTitle).filter(Boolean)
+            : wikitextMod.cleanPageList(String(titles || ''));
+
+        var dedup = [];
+        var seen = Object.create(null);
+        for (var i = 0; i < list.length; i++) {
+            if (!Object.prototype.hasOwnProperty.call(seen, list[i])) {
+                seen[list[i]] = true;
+                dedup.push(list[i]);
+            }
+        }
+
+        var titleToQid = Object.create(null);
+        var entitiesByQid = Object.create(null);
+        if (dedup.length === 0) {
+            return { titleToQid: titleToQid, entitiesByQid: entitiesByQid, siteFilter: siteFilter || '' };
+        }
+
+        function getHintEntity(q) {
+            if (!hintEntities) {
+                return null;
+            }
+            return (hintEntities instanceof Map)
+                ? hintEntities.get(q)
+                : (Object.prototype.hasOwnProperty.call(hintEntities, q) ? hintEntities[q] : null);
+        }
+
+        for (var b = 0; b < dedup.length; b += config.BATCH_SIZE) {
+            var batch = dedup.slice(b, b + config.BATCH_SIZE);
+            var hiData = await callWithRetry(hiApi, 'get', {
+                action: 'query',
+                titles: batch,
+                prop: 'pageprops',
+                ppprop: 'wikibase_item',
+                redirects: 1
+            });
+
+            var extracted = extractOrderedPagesFromQuery(hiData && hiData.query, batch);
+            var orderedPages = extracted.orderedPages;
+            var missingQids = [];
+            var qidSeen = Object.create(null);
+
+            for (var p = 0; p < orderedPages.length; p++) {
+                var pg = orderedPages[p];
+                if (!pg || pg.missing !== undefined || pg.invalid !== undefined) {
+                    continue;
+                }
+                var q = pg.pageprops && pg.pageprops.wikibase_item;
+                if (!q) {
+                    continue;
+                }
+                if (pg.title) {
+                    titleToQid[pg.title] = q;
+                }
+                var hintEnt = getHintEntity(q);
+                if (hintEnt) {
+                    entitiesByQid[q] = hintEnt;
+                } else if (!Object.prototype.hasOwnProperty.call(qidSeen, q)) {
+                    qidSeen[q] = true;
+                    missingQids.push(q);
+                }
+            }
+
+            for (var bi = 0; bi < batch.length; bi++) {
+                var resolvedTitle = extracted.batchToFinalTitle[batch[bi]];
+                if (resolvedTitle && titleToQid[resolvedTitle]) {
+                    titleToQid[batch[bi]] = titleToQid[resolvedTitle];
+                }
+            }
+
+            if (missingQids.length > 0) {
+                var fetched = await fetchWikidataEntitiesByQids(missingQids, siteFilter);
+                var fKeys = Object.keys(fetched);
+                for (var fk = 0; fk < fKeys.length; fk++) {
+                    var reqQ = fKeys[fk];
+                    var fEnt = fetched[reqQ];
+                    if (fEnt) {
+                        entitiesByQid[reqQ] = fEnt;
+                        if (fEnt.id && fEnt.id !== reqQ) {
+                            entitiesByQid[fEnt.id] = fEnt;
+                        }
+                    }
+                }
+            }
+        }
+
+        return {
+            titleToQid: titleToQid,
+            entitiesByQid: entitiesByQid,
+            siteFilter: siteFilter || ''
         };
     }
 
@@ -973,6 +1114,7 @@ function createApiClient(options) {
     async function createCategory(hiCatTitle, wikitext, summary) {
         var payload = buildCreateCategoryPayload(hiCatTitle, wikitext, summary);
         var res = await callWithRetry(hiApi, 'postWithEditToken', payload);
+        catMetaCache.delete(categoryFilter.normalizeCategoryTitle(hiCatTitle));
         return (res && res.edit) ? res.edit : res;
     }
 
@@ -990,7 +1132,14 @@ function createApiClient(options) {
 
     async function addWikidataSitelink(qid, site, title, summary) {
         var payload = buildAddSitelinkPayload(qid, site, title, summary);
-        return await callWithRetry(wdApi, 'postWithEditToken', payload);
+        var res = await callWithRetry(wdApi, 'postWithEditToken', payload);
+        if ((!site || site === 'hiwiki') && qid && qidToCatCacheKeys.has(qid)) {
+            qidToCatCacheKeys.get(qid).forEach(function (ck) {
+                defaultCatCache.delete(ck);
+            });
+            qidToCatCacheKeys.delete(qid);
+        }
+        return res;
     }
 
     async function loadUserIgnoreConfig(username) {
@@ -1056,6 +1205,7 @@ function createApiClient(options) {
         fetchWikidataEntitiesByQids: fetchWikidataEntitiesByQids,
         fetchWikidataCategoryMappings: fetchWikidataCategoryMappings,
         executeBatchPreFilter: executeBatchPreFilter,
+        prefetchBatchContext: prefetchBatchContext,
         editPage: editPage,
         buildCreateCategoryPayload: buildCreateCategoryPayload,
         createCategory: createCategory,

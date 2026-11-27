@@ -381,4 +381,113 @@ describe('Tier 5 — Adversarial Coverage Hardening', function () {
             env.cleanup();
         }
     });
+
+    it('T5.9 Logical Dry Run & Details Table: fast zero-delay scan renders interactive table rows, inline diff, selective row save, and Save All Ready', async function () {
+        var fixtures = harness.createRealisticHindiFixtures();
+        fixtures.hiPages['परीक्षण तालिका'] = {
+            pageid: 951,
+            ns: 0,
+            title: 'परीक्षण तालिका',
+            timestamp: '2026-11-27T11:00:00Z',
+            wikitext: 'तालिका परीक्षण लेख।',
+            categories: [],
+            qid: 'Q951'
+        };
+        fixtures.wikidataEntities['Q951'] = {
+            id: 'Q951',
+            sitelinks: {
+                hiwiki: { title: 'परीक्षण तालिका' },
+                enwiki: { title: 'Test Table En' },
+                bnwiki: { title: 'Test Table Bn' }
+            }
+        };
+        fixtures.foreignPages.enwiki['Test Table En'] = {
+            title: 'Test Table En',
+            categories: ['Category:India']
+        };
+        fixtures.foreignPages.bnwiki['Test Table Bn'] = {
+            title: 'Test Table Bn',
+            categories: ['বিষয়শ্রেণী:ভারতের ইতিহাস']
+        };
+
+        var env = harness.createCatSyncEnvironment({
+            manualTimers: true,
+            fixtures: fixtures
+        });
+        try {
+            await env.loadAndMountApp();
+            var $ = env.$;
+
+            $('.catsync-wiki-checkbox[value="bnwiki"]').prop('checked', true);
+            $('#catsync-wiki-mode').val('combined');
+            $('#catsync-auto-prefilter').prop('checked', false);
+            $('#catsync-auto-trim').prop('checked', true);
+            $('#catsync-dryrun').prop('checked', true);
+            $('#catsync-delay').val('5');
+            $('#catsync-input').val('परीक्षण तालिका\nभारत');
+            $('#catsync-start').trigger('click');
+
+            // Logical Dry Run must finish scanning immediately without arming 5s manualTimers
+            await env.waitForCondition(function () {
+                return $('#catsync-start').prop('disabled') === false && Number($('#stat-done').text()) === 2;
+            });
+
+            assert.equal(env.pendingTimers.length, 0, 'Dry Run scan must not block on multi-second edit delays');
+            assert.equal(env.edits.length, 0, 'Dry Run scan must never perform live wiki edits');
+
+            // Results Details Table populated with both ready rows; Box 2A keeps unsaved ready pages
+            assert.notEqual($('#catsync-results-wrap').css('display'), 'none');
+            var rows = $('#catsync-results-tbody tr.catsync-result-row');
+            assert.equal(rows.length, 2);
+            assert.equal(rows.eq(0).attr('data-status'), 'ready');
+            assert.equal(rows.eq(1).attr('data-status'), 'ready');
+            assert.notEqual($('#catsync-save-all-ready-btn').css('display'), 'none');
+            assert.ok($('#catsync-input').val().indexOf('परीक्षण तालिका') !== -1, 'Dry Run must keep unsaved ready page in Box 2A');
+
+            // Toggle inline Diff on Row 1 and uncheck one category before saving Row 1
+            rows.eq(0).find('.catsync-row-diff-btn').trigger('click');
+            var diffRow = rows.eq(0).next('tr.catsync-diff-row');
+            assert.equal(diffRow.length, 1);
+            assert.equal(diffRow.find('.catsync-diff-table').length, 1);
+            assert.equal(rows.eq(0).find('.catsync-row-diff-btn').text(), 'अंतर छिपाएँ');
+
+            var chksRow1 = rows.eq(0).find('.catsync-row-cat-chk');
+            assert.equal(chksRow1.length, 2);
+            chksRow1.eq(1).prop('checked', false).trigger('change');
+            assert.equal(diffRow.text().indexOf('श्रेणी:भारत का इतिहास'), -1, 'Unchecked category must disappear from live inline diff');
+
+            // Save Row 1 directly from Details Table
+            rows.eq(0).find('.catsync-row-save-btn').trigger('click');
+            await env.waitForCondition(function () {
+                return env.edits.length === 1 &&
+                    $('#catsync-results-tbody tr.catsync-result-row').eq(0).attr('data-status') === 'saved';
+            });
+
+            assert.equal(env.edits[0].title, 'परीक्षण तालिका');
+            assert.ok(env.edits[0].text.indexOf('[[श्रेणी:भारत]]') !== -1);
+            assert.equal(env.edits[0].text.indexOf('[[श्रेणी:भारत का इतिहास]]'), -1);
+
+            var updatedRow1 = $('#catsync-results-tbody tr.catsync-result-row').eq(0);
+            assert.equal(updatedRow1.attr('data-status'), 'saved');
+            assert.equal(updatedRow1.attr('data-done'), '1');
+            assert.equal($('#catsync-input').val().indexOf('परीक्षण तालिका'), -1, 'Saved page should now trim from Box 2A');
+            assert.ok($('#catsync-input').val().indexOf('भारत') !== -1, 'Second unsaved page remains in Box 2A');
+
+            // Save remaining ready row via Save All Ready button
+            $('#catsync-save-all-ready-btn').trigger('click');
+            await env.waitForCondition(function () {
+                return env.edits.length === 2 &&
+                    $('#catsync-results-tbody tr.catsync-result-row[data-status="saved"]').length === 2 &&
+                    $('#catsync-save-all-ready-btn').css('display') === 'none';
+            });
+            assert.equal(env.edits[1].title, 'भारत');
+
+            // Clear done rows hides empty table cleanly
+            $('#catsync-clear-done-rows-btn').trigger('click');
+            assert.equal($('#catsync-results-tbody tr.catsync-result-row').length, 0);
+            assert.equal($('#catsync-results-wrap').css('display'), 'none');
+        } finally {
+            env.cleanup();
+        }
+    });
 });

@@ -257,3 +257,44 @@ test('exporters format newline-separated logs, Wikitext tables, RFC-4180 CSV, an
     var parsed = JSON.parse(json);
     assert.deepEqual(parsed.processed, ['भारत']);
 });
+
+test('syncEngine runBatch batches QID prefetching, supports Dry Run concurrency, and preserves deterministic order', async function () {
+    var env = mockMwMod.createMockMw();
+    var client = apiClientMod.createApiClient({
+        hiApi: env.hiApi,
+        wdApi: env.wdApi,
+        getForeignApi: env.getForeignApi,
+        sleepFn: async function () {}
+    });
+    var engine = syncEngineMod.createSyncEngine({ apiClient: client, sleepFn: async function () {} });
+
+    var analyzedOrder = [];
+    var summary = await engine.runBatch(
+        ['भारत', '1857 का विद्रोह', 'मात्मा गांधी'], // Note: 3rd page is missing
+        {
+            wikiMode: 'combined',
+            enabledSites: ['enwiki', 'bnwiki'],
+            delaySec: 0,
+            dryRun: true,
+            concurrency: 2
+        },
+        {
+            onPageAnalyzed: function (analysis) {
+                analyzedOrder.push(analysis.canonicalTitle || analysis.title);
+            }
+        }
+    );
+
+    assert.equal(summary.total, 3);
+    assert.equal(summary.done, 3);
+    assert.equal(summary.edited, 0);
+    assert.deepEqual(analyzedOrder, ['भारत', '1857 का विद्रोह', 'मात्मा गांधी']);
+    assert.equal(summary.results[1].status, 'ready');
+    assert.equal(summary.results[2].status, 'skipped');
+    assert.equal(env.callLog.filter(function (c) { return c.method === 'postWithEditToken'; }).length, 0);
+
+    var wdBatchEntityQueries = env.callLog.filter(function (c) {
+        return c.wiki === 'wikidatawiki' && c.params && c.params.action === 'wbgetentities' && c.params.ids;
+    });
+    assert.equal(wdBatchEntityQueries.length, 1, 'runBatch should batch all QID entity fetches into 1 wbgetentities request per chunk');
+});

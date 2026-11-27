@@ -34,8 +34,8 @@ function createDiffPanel(jQuery, mw, deps) {
         return jQuery('#catsync-review-panel');
     }
 
-    function renderSideBySideDiff(diffLines) {
-        var container = jQuery('#catsync-review-diff').empty();
+    function renderDiffInto(containerEl, diffLines) {
+        var container = jQuery(containerEl).empty();
         var scroll = jQuery('<div>');
         var table = jQuery('<table>').addClass('catsync-diff-table');
         var thead = jQuery('<thead>');
@@ -95,39 +95,17 @@ function createDiffPanel(jQuery, mw, deps) {
         container.append(scroll);
     }
 
-    function computePreview(analysisResult) {
-        var selectedCats = [];
-        var selectedWikis = [];
-        var wikiSeen = {};
+    function renderSideBySideDiff(diffLines) {
+        renderDiffInto(jQuery('#catsync-review-diff'), diffLines);
+    }
 
-        jQuery('#catsync-review-cats .catsync-cat-checkbox').each(function () {
-            var cb = jQuery(this);
-            if (cb.is(':checked')) {
-                var catTitle = cb.attr('data-title');
-                var wikiName = cb.attr('data-wiki') || '';
-                if (catTitle) {
-                    selectedCats.push(catTitle);
-                }
-                if (wikiName && !wikiSeen[wikiName]) {
-                    wikiSeen[wikiName] = true;
-                    selectedWikis.push(wikiName);
-                }
-            }
-        });
-
-        var existingCount = (analysisResult.existingCategories || []).length;
-        var hasValidCat = (existingCount + selectedCats.length) >= 1;
-        var uncatCheckbox = jQuery('#catsync-review-remove-uncat');
-        var canRemoveUncat = (analysisResult.maintenanceTemplatesFound || []).length > 0 && hasValidCat;
-
-        uncatCheckbox.prop('disabled', !canRemoveUncat);
-        if (!canRemoveUncat) {
-            uncatCheckbox.prop('checked', false);
-        }
-        var doRemoveUncat = canRemoveUncat && uncatCheckbox.is(':checked');
-        var doHealthFix = jQuery('#catsync-review-apply-health').is(':checked');
-        var doDefaultSort = jQuery('#catsync-review-apply-defaultsort').is(':checked');
-        var defaultSortVal = doDefaultSort ? (jQuery('#catsync-review-defaultsort-val').val() || '').trim() : null;
+    function computeSelectionPreview(analysisResult, selOptions) {
+        var opt = selOptions || {};
+        var selectedCats = Array.isArray(opt.selectedCategories) ? opt.selectedCategories : [];
+        var selectedWikis = Array.isArray(opt.selectedWikis) ? opt.selectedWikis : [];
+        var doRemoveUncat = Boolean(opt.removeMaintenanceTemplates);
+        var doHealthFix = Boolean(opt.applyHealthFixes);
+        var defaultSortVal = opt.defaultSort || null;
 
         var workingText = analysisResult.originalWikitext || '';
         var healthFixesApplied = [];
@@ -171,12 +149,64 @@ function createDiffPanel(jQuery, mw, deps) {
             ? wikitextMod.computeLineDiff(analysisResult.originalWikitext || '', nextText)
             : fallbackComputeLineDiff(analysisResult.originalWikitext || '', nextText);
 
-        jQuery('#catsync-review-summary').text(summary);
-        renderSideBySideDiff(diffLines);
-
         var hasAnyChange = nextText !== (analysisResult.originalWikitext || '') &&
             (selectedCats.length > 0 || removedTemplates.length > 0 || healthFixesApplied.length > 0 || Boolean(defaultSortVal));
-        jQuery('#catsync-review-save').prop('disabled', !hasAnyChange);
+
+        return {
+            nextText: nextText,
+            summary: summary,
+            diffLines: diffLines,
+            hasAnyChange: hasAnyChange,
+            removedTemplates: removedTemplates,
+            healthFixesApplied: healthFixesApplied
+        };
+    }
+
+    function computePreview(analysisResult) {
+        var selectedCats = [];
+        var selectedWikis = [];
+        var wikiSeen = {};
+
+        jQuery('#catsync-review-cats .catsync-cat-checkbox').each(function () {
+            var cb = jQuery(this);
+            if (cb.is(':checked')) {
+                var catTitle = cb.attr('data-title');
+                var wikiName = cb.attr('data-wiki') || '';
+                if (catTitle) {
+                    selectedCats.push(catTitle);
+                }
+                if (wikiName && !wikiSeen[wikiName]) {
+                    wikiSeen[wikiName] = true;
+                    selectedWikis.push(wikiName);
+                }
+            }
+        });
+
+        var existingCount = (analysisResult.existingCategories || []).length;
+        var hasValidCat = (existingCount + selectedCats.length) >= 1;
+        var uncatCheckbox = jQuery('#catsync-review-remove-uncat');
+        var canRemoveUncat = (analysisResult.maintenanceTemplatesFound || []).length > 0 && hasValidCat;
+
+        uncatCheckbox.prop('disabled', !canRemoveUncat);
+        if (!canRemoveUncat) {
+            uncatCheckbox.prop('checked', false);
+        }
+        var doRemoveUncat = canRemoveUncat && uncatCheckbox.is(':checked');
+        var doHealthFix = jQuery('#catsync-review-apply-health').is(':checked');
+        var doDefaultSort = jQuery('#catsync-review-apply-defaultsort').is(':checked');
+        var defaultSortVal = doDefaultSort ? (jQuery('#catsync-review-defaultsort-val').val() || '').trim() : null;
+
+        var preview = computeSelectionPreview(analysisResult, {
+            selectedCategories: selectedCats,
+            selectedWikis: selectedWikis,
+            removeMaintenanceTemplates: doRemoveUncat,
+            applyHealthFixes: doHealthFix,
+            defaultSort: defaultSortVal || null
+        });
+
+        jQuery('#catsync-review-summary').text(preview.summary);
+        renderSideBySideDiff(preview.diffLines);
+        jQuery('#catsync-review-save').prop('disabled', !preview.hasAnyChange);
 
         return {
             selectedCategories: selectedCats,
@@ -335,7 +365,9 @@ function createDiffPanel(jQuery, mw, deps) {
     return {
         openReview: openReview,
         cancelPendingReview: cancelPendingReview,
-        renderSideBySideDiff: renderSideBySideDiff
+        renderSideBySideDiff: renderSideBySideDiff,
+        renderDiffInto: renderDiffInto,
+        computeSelectionPreview: computeSelectionPreview
     };
 }
 

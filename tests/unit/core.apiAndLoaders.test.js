@@ -322,3 +322,60 @@ test('apiClient bypasses persistent wdqs1017 maxlag on read-only GET while keepi
     var editLog = env.callLog.filter(function (c) { return c.method === 'postWithEditToken'; });
     assert.equal(editLog[0].params.maxlag, 5);
 });
+
+test('apiClient caches Hindi category metadata across calls, invalidates on createCategory, and prefetchBatchContext reuses hintEntities', async function () {
+    var fixtures = mockMwMod.createRealisticHindiFixtures();
+    var env = mockMwMod.createMockMw(fixtures);
+    var client = apiClientMod.createApiClient({
+        hiApi: env.hiApi,
+        wdApi: env.wdApi,
+        getForeignApi: env.getForeignApi,
+        sleepFn: async function () {}
+    });
+
+    var m1 = await client.fetchCategoryMetadataBatch(['श्रेणी:भारत', 'श्रेणी:भारत अनिर्मित कैश']);
+    assert.equal(m1['श्रेणी:भारत'].missing, false);
+    assert.equal(m1['श्रेणी:भारत अनिर्मित कैश'].missing, true);
+    var hiCallsAfterFirst = env.callLog.filter(function (c) {
+        return c.wiki === 'hiwiki' && c.params && c.params.prop && String(c.params.prop).indexOf('categoryinfo') !== -1;
+    }).length;
+    assert.equal(hiCallsAfterFirst, 1);
+
+    // Second fetch for same categories must serve purely from catMetaCache
+    var m2 = await client.fetchCategoryMetadataBatch(['श्रेणी:भारत']);
+    assert.equal(m2['श्रेणी:भारत'].missing, false);
+    var hiCallsAfterSecond = env.callLog.filter(function (c) {
+        return c.wiki === 'hiwiki' && c.params && c.params.prop && String(c.params.prop).indexOf('categoryinfo') !== -1;
+    }).length;
+    assert.equal(hiCallsAfterSecond, 1, 'Cached category metadata must not issue a second hiwiki request');
+
+    // createCategory must invalidate catMetaCache entry
+    await client.createCategory('श्रेणी:भारत अनिर्मित कैश', '[[श्रेणी:भारत]]', 'नई श्रेणी');
+    fixtures.hiPages['श्रेणी:भारत अनिर्मित कैश'] = {
+        pageid: 9991,
+        ns: 14,
+        title: 'श्रेणी:भारत अनिर्मित कैश',
+        timestamp: '2026-11-27T12:00:00Z',
+        wikitext: '[[श्रेणी:भारत]]',
+        categories: ['श्रेणी:भारत']
+    };
+    var m3 = await client.fetchCategoryMetadataBatch(['श्रेणी:भारत अनिर्मित कैश']);
+    assert.equal(m3['श्रेणी:भारत अनिर्मित कैश'].missing, false, 'createCategory must clear missing cache entry');
+
+    // Pre-Filter + prefetchBatchContext reuse hintEntities without duplicate wbgetentities requests
+    var pre = await client.executeBatchPreFilter(['भारत'], { wikiMode: 'enonly', enabledSites: ['enwiki'] });
+    assert.ok(pre.entitiesByQid && pre.entitiesByQid.Q668, 'executeBatchPreFilter should expose entitiesByQid');
+    var wdCountBeforePrefetch = env.callLog.filter(function (c) { return c.wiki === 'wikidatawiki'; }).length;
+
+    var pf = await client.prefetchBatchContext(['भारत', '1857 का विद्रोह'], 'enwiki', pre.entitiesByQid);
+    assert.equal(pf.titleToQid['भारत'], 'Q668');
+    assert.ok(pf.entitiesByQid.Q191529 && pf.entitiesByQid.Q668);
+
+    var wdIdsQueriesAfterPrefetch = env.callLog.filter(function (c) {
+        return c.wiki === 'wikidatawiki' && c.params && c.params.ids;
+    });
+    var lastWdQuery = wdIdsQueriesAfterPrefetch[wdIdsQueriesAfterPrefetch.length - 1];
+    assert.ok(lastWdQuery && Array.isArray(lastWdQuery.params.ids));
+    assert.equal(lastWdQuery.params.ids.indexOf('Q668'), -1, 'prefetchBatchContext should skip QID already cached from Pre-Filter');
+    assert.ok(env.callLog.filter(function (c) { return c.wiki === 'wikidatawiki'; }).length === wdCountBeforePrefetch + 1);
+});
