@@ -514,8 +514,14 @@ function initCatSyncApp(options) {
         if (type === 'allpages' && $('#catsync-ns').val() === 'all') {
             $('#catsync-ns').val('0');
         }
+        $('#catsync-source-input-wrap').toggle(type !== 'uncategorized');
         $('#catsync-depth-wrap').toggle(type === 'subcat');
         $('#catsync-advanced-loader-box').toggle(type === 'petscan' || type === 'sparql');
+    });
+
+    $('#catsync-clear-log-btn').on('click', function () {
+        $('#catsync-log').empty().append($('<em>').css('color', '#72777d').text('कार्यवाही का विवरण यहाँ प्रदर्शित होगा...'));
+        plainLogEntries = [];
     });
 
     // Phase 1 Fetch button
