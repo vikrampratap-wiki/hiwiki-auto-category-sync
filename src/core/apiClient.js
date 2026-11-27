@@ -12,16 +12,22 @@ function defaultSleep(ms) {
     });
 }
 
+function parseLagSeconds(infoMsg) {
+    var m = String(infoMsg || '').match(/(\d+(?:\.\d+)?)\s*seconds?\s*lagged/i);
+    return m ? parseFloat(m[1]) : 0;
+}
+
 function extractApiErrorInfo(err) {
     if (!err) {
-        return { code: 'unknown', status: 0, message: 'अज्ञात त्रुटि', retryAfterMs: 0 };
+        return { code: 'unknown', status: 0, message: 'अज्ञात त्रुटि', retryAfterMs: 0, lagSec: 0 };
     }
     if (typeof err === 'string') {
         return {
             code: err,
             status: 0,
             message: err,
-            retryAfterMs: 0
+            retryAfterMs: 0,
+            lagSec: parseLagSeconds(err)
         };
     }
 
@@ -35,6 +41,11 @@ function extractApiErrorInfo(err) {
         var ra = err.headers.get('retry-after');
         if (ra && !isNaN(Number(ra))) {
             retryAfterSec = Number(ra);
+        }
+    } else if (err.xhr && typeof err.xhr.getResponseHeader === 'function') {
+        var xhrRa = err.xhr.getResponseHeader('Retry-After');
+        if (xhrRa && !isNaN(Number(xhrRa))) {
+            retryAfterSec = Number(xhrRa);
         }
     } else if (err.retryAfter && !isNaN(Number(err.retryAfter))) {
         retryAfterSec = Number(err.retryAfter);
@@ -54,7 +65,8 @@ function extractApiErrorInfo(err) {
         code: code || 'http',
         status: status,
         message: code ? (code + ': ' + info) : info,
-        retryAfterMs: retryAfterSec > 0 ? retryAfterSec * 1000 : 0
+        retryAfterMs: retryAfterSec > 0 ? retryAfterSec * 1000 : 0,
+        lagSec: parseLagSeconds(info)
     };
 }
 
@@ -134,15 +146,22 @@ function createApiClient(options) {
     var defaultMaxlag = opts.maxlag !== undefined ? opts.maxlag : config.DEFAULT_MAXLAG;
 
     var defaultCatCache = new Map();
+    var wdqsReadBypassUntil = 0;
 
     async function callWithRetry(api, methodName, params) {
         if (!api || typeof api[methodName] !== 'function') {
             throw new Error('API client method missing: ' + methodName);
         }
-        var reqParams = Object.assign({ maxlag: defaultMaxlag }, params);
+        var isReadOnlyGet = (methodName === 'get');
+        var callerPinnedMaxlag = Boolean(params && params.maxlag !== undefined);
+        var reqParams = Object.assign({}, params);
+        if (!callerPinnedMaxlag && !(isReadOnlyGet && Date.now() < wdqsReadBypassUntil)) {
+            reqParams.maxlag = defaultMaxlag;
+        }
         var ajaxOpts = { headers: { 'Api-User-Agent': userAgent } };
 
         var attempt = 0;
+        var didReadFallback = false;
         while (true) {
             try {
                 return await wrapMwCall(function () {
@@ -150,12 +169,38 @@ function createApiClient(options) {
                 });
             } catch (err) {
                 var info = extractApiErrorInfo(err);
-                if (attempt < maxRetries && isTransientApiError(info)) {
-                    var waitMs = info.retryAfterMs || (baseRetryDelayMs * Math.pow(2, attempt));
+
+                // WDQS (wdqs1017 etc.) on Wikidata routinely lags >5s without affecting read-only GETs;
+                // bypass maxlag on read-only GET calls so user runs do not fail on query-service lag.
+                if (isReadOnlyGet && info.code === 'maxlag' && /\bwdqs\d*\b/i.test(info.message) && !didReadFallback) {
+                    wdqsReadBypassUntil = Date.now() + 60000;
+                    delete reqParams.maxlag;
+                    didReadFallback = true;
+                    continue;
+                }
+
+                var effectiveMaxRetries = (!isReadOnlyGet && info.code === 'maxlag')
+                    ? Math.max(maxRetries, 5)
+                    : maxRetries;
+
+                if (attempt < effectiveMaxRetries && isTransientApiError(info)) {
+                    var backoffMs = baseRetryDelayMs * Math.pow(2, attempt);
+                    var waitMs = info.retryAfterMs || backoffMs;
+                    if (!isReadOnlyGet && info.code === 'maxlag' && !info.retryAfterMs && info.lagSec > 0) {
+                        waitMs = Math.max(backoffMs, Math.min(Math.ceil(info.lagSec * 1000) + 500, 10000));
+                    }
                     attempt++;
                     await sleepFn(waitMs);
                     continue;
                 }
+
+                // Final read-only fallback without maxlag if non-WDQS maxlag persisted across all GET retries
+                if (isReadOnlyGet && info.code === 'maxlag' && !didReadFallback && reqParams.maxlag !== undefined) {
+                    delete reqParams.maxlag;
+                    didReadFallback = true;
+                    continue;
+                }
+
                 if (err instanceof Error) {
                     if (!err.code && info.code) {
                         err.code = info.code;

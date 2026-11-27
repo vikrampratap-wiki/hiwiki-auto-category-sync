@@ -104,6 +104,7 @@ function initCatSyncApp(options) {
     var plainLogEntries = [];
     var lastBatchResults = [];
     var foreignApiCache = Object.create(null);
+    var healthBadgeCount = 0;
 
     function abortableSleep(ms) {
         if (typeof opts.sleepFn === 'function') {
@@ -422,6 +423,36 @@ function initCatSyncApp(options) {
     // Wire helper panel handlers (Tools 2, 3, 7)
     helperPanels.initHandlers(function () { return apiClient; }, getUsername);
 
+    function switchTab(tabName) {
+        var showHelpers = (tabName === 'helpers');
+        $('#catsync-panel-main').toggle(!showHelpers);
+        $('#catsync-panel-helpers').toggle(showHelpers);
+        $('#catsync-tab-main')
+            .toggleClass('catsync-tab-active', !showHelpers)
+            .attr('aria-selected', String(!showHelpers));
+        $('#catsync-tab-helpers')
+            .toggleClass('catsync-tab-active', showHelpers)
+            .attr('aria-selected', String(showHelpers));
+    }
+
+    function updateHelpersBadge() {
+        var missingCount = Object.keys(helperPanels.getMissingFrequencyMap() || {}).length;
+        var totalBadge = missingCount + healthBadgeCount;
+        var badgeEl = $('#catsync-helpers-badge');
+        if (totalBadge > 0) {
+            badgeEl.text(totalBadge).show();
+        } else {
+            badgeEl.text('0').hide();
+        }
+    }
+
+    $('#catsync-tab-main, #catsync-back-main-btn').on('click', function () {
+        switchTab('main');
+    });
+    $('#catsync-tab-helpers, #catsync-open-helpers-btn').on('click', function () {
+        switchTab('helpers');
+    });
+
     // Pre-fill ?targetpage=
     var urlTargetPage = mwObj.util && typeof mwObj.util.getParamValue === 'function'
         ? mwObj.util.getParamValue('targetpage')
@@ -447,6 +478,7 @@ function initCatSyncApp(options) {
                 }
                 if (s.missingFrequency) {
                     helperPanels.setMissingFrequencyMap(s.missingFrequency);
+                    updateHelpersBadge();
                 }
                 updateLineCount();
                 notify('पिछला सत्र सफलतापूर्वक पुनर्स्थापित किया गया।', 'success');
@@ -729,6 +761,8 @@ function initCatSyncApp(options) {
         var stopBtn = $('#catsync-stop');
         $('#catsync-log').empty();
         plainLogEntries = [];
+        healthBadgeCount = 0;
+        updateHelpersBadge();
 
         isStopRequested = false;
         setMutatingControlsDisabled(true);
@@ -790,6 +824,7 @@ function initCatSyncApp(options) {
 
                     if (Array.isArray(analysis.missingInHindi) && analysis.missingInHindi.length > 0) {
                         helperPanels.recordMissingCategories(analysis.missingInHindi);
+                        updateHelpersBadge();
                         if (settings.showMissing) {
                             var mNames = analysis.missingInHindi.map(function (m) {
                                 return typeof m === 'string' ? m : m.foreignTitle;
@@ -800,6 +835,8 @@ function initCatSyncApp(options) {
 
                     if (analysis.healthAudit && Array.isArray(analysis.healthAudit.issues) && analysis.healthAudit.issues.length > 0) {
                         helperPanels.renderHealthAudit(analysis);
+                        healthBadgeCount += analysis.healthAudit.issues.length;
+                        updateHelpersBadge();
                     }
 
                     if (analysis.status === 'skipped' || analysis.status === 'blocked') {

@@ -1680,16 +1680,22 @@
             });
         }
 
+        function parseLagSeconds(infoMsg) {
+            var m = String(infoMsg || '').match(/(\d+(?:\.\d+)?)\s*seconds?\s*lagged/i);
+            return m ? parseFloat(m[1]) : 0;
+        }
+
         function extractApiErrorInfo(err) {
             if (!err) {
-                return { code: 'unknown', status: 0, message: 'अज्ञात त्रुटि', retryAfterMs: 0 };
+                return { code: 'unknown', status: 0, message: 'अज्ञात त्रुटि', retryAfterMs: 0, lagSec: 0 };
             }
             if (typeof err === 'string') {
                 return {
                     code: err,
                     status: 0,
                     message: err,
-                    retryAfterMs: 0
+                    retryAfterMs: 0,
+                    lagSec: parseLagSeconds(err)
                 };
             }
 
@@ -1703,6 +1709,11 @@
                 var ra = err.headers.get('retry-after');
                 if (ra && !isNaN(Number(ra))) {
                     retryAfterSec = Number(ra);
+                }
+            } else if (err.xhr && typeof err.xhr.getResponseHeader === 'function') {
+                var xhrRa = err.xhr.getResponseHeader('Retry-After');
+                if (xhrRa && !isNaN(Number(xhrRa))) {
+                    retryAfterSec = Number(xhrRa);
                 }
             } else if (err.retryAfter && !isNaN(Number(err.retryAfter))) {
                 retryAfterSec = Number(err.retryAfter);
@@ -1722,7 +1733,8 @@
                 code: code || 'http',
                 status: status,
                 message: code ? (code + ': ' + info) : info,
-                retryAfterMs: retryAfterSec > 0 ? retryAfterSec * 1000 : 0
+                retryAfterMs: retryAfterSec > 0 ? retryAfterSec * 1000 : 0,
+                lagSec: parseLagSeconds(info)
             };
         }
 
@@ -1802,15 +1814,22 @@
             var defaultMaxlag = opts.maxlag !== undefined ? opts.maxlag : config.DEFAULT_MAXLAG;
 
             var defaultCatCache = new Map();
+            var wdqsReadBypassUntil = 0;
 
             async function callWithRetry(api, methodName, params) {
                 if (!api || typeof api[methodName] !== 'function') {
                     throw new Error('API client method missing: ' + methodName);
                 }
-                var reqParams = Object.assign({ maxlag: defaultMaxlag }, params);
+                var isReadOnlyGet = (methodName === 'get');
+                var callerPinnedMaxlag = Boolean(params && params.maxlag !== undefined);
+                var reqParams = Object.assign({}, params);
+                if (!callerPinnedMaxlag && !(isReadOnlyGet && Date.now() < wdqsReadBypassUntil)) {
+                    reqParams.maxlag = defaultMaxlag;
+                }
                 var ajaxOpts = { headers: { 'Api-User-Agent': userAgent } };
 
                 var attempt = 0;
+                var didReadFallback = false;
                 while (true) {
                     try {
                         return await wrapMwCall(function () {
@@ -1818,12 +1837,38 @@
                         });
                     } catch (err) {
                         var info = extractApiErrorInfo(err);
-                        if (attempt < maxRetries && isTransientApiError(info)) {
-                            var waitMs = info.retryAfterMs || (baseRetryDelayMs * Math.pow(2, attempt));
+
+                        // WDQS (wdqs1017 etc.) on Wikidata routinely lags >5s without affecting read-only GETs;
+                        // bypass maxlag on read-only GET calls so user runs do not fail on query-service lag.
+                        if (isReadOnlyGet && info.code === 'maxlag' && /\bwdqs\d*\b/i.test(info.message) && !didReadFallback) {
+                            wdqsReadBypassUntil = Date.now() + 60000;
+                            delete reqParams.maxlag;
+                            didReadFallback = true;
+                            continue;
+                        }
+
+                        var effectiveMaxRetries = (!isReadOnlyGet && info.code === 'maxlag')
+                            ? Math.max(maxRetries, 5)
+                            : maxRetries;
+
+                        if (attempt < effectiveMaxRetries && isTransientApiError(info)) {
+                            var backoffMs = baseRetryDelayMs * Math.pow(2, attempt);
+                            var waitMs = info.retryAfterMs || backoffMs;
+                            if (!isReadOnlyGet && info.code === 'maxlag' && !info.retryAfterMs && info.lagSec > 0) {
+                                waitMs = Math.max(backoffMs, Math.min(Math.ceil(info.lagSec * 1000) + 500, 10000));
+                            }
                             attempt++;
                             await sleepFn(waitMs);
                             continue;
                         }
+
+                        // Final read-only fallback without maxlag if non-WDQS maxlag persisted across all GET retries
+                        if (isReadOnlyGet && info.code === 'maxlag' && !didReadFallback && reqParams.maxlag !== undefined) {
+                            delete reqParams.maxlag;
+                            didReadFallback = true;
+                            continue;
+                        }
+
                         if (err instanceof Error) {
                             if (!err.code && info.code) {
                                 err.code = info.code;
@@ -4123,6 +4168,10 @@
                 '.catsync-chip { display:inline-flex; align-items:center; gap:6px; background:#eaecf0; border:1px solid #c8ccd1; border-radius:12px; padding:2px 8px; font-size:12px; margin:2px; }',
                 '.catsync-helper-grid { display:flex; flex-wrap:wrap; gap:12px; margin-top:14px; }',
                 '.catsync-helper-card { flex:1 1 320px; min-width:0; background:#f8f9fa; border:1px solid #c8ccd1; border-radius:4px; padding:12px; }',
+                '.catsync-tabs { display:flex; gap:6px; border-bottom:2px solid #a2a9b1; margin-bottom:14px; flex-wrap:wrap; }',
+                '.catsync-tab-btn { padding:8px 16px; border:1px solid #c8ccd1; border-bottom:none; border-radius:4px 4px 0 0; background:#eaecf0; color:#54595d; cursor:pointer; font-weight:bold; font-size:13px; display:inline-flex; align-items:center; gap:6px; }',
+                '.catsync-tab-btn.catsync-tab-active { background:#fff; color:#202122; border-color:#a2a9b1; margin-bottom:-2px; padding-bottom:10px; border-bottom:2px solid #fff; }',
+                '.catsync-tab-badge { display:inline-block; padding:1px 7px; border-radius:10px; font-size:11px; background:#3366cc; color:#fff; font-weight:bold; }',
                 '@media (max-width: 640px) {',
                 '  .catsync-container { padding:10px; }',
                 '  .catsync-col-2a, .catsync-col-2b, .catsync-helper-card { flex:1 1 100%; }',
@@ -4162,6 +4211,15 @@
             parts.push('<div id="catsync-root" class="catsync-container">');
 
             parts.push('<p style="margin-top:0; color:#202122; line-height:1.5;">यह प्रशासनिक उपकरण विकीडेटा (Wikidata) के माध्यम से अंग्रेज़ी, भारतीय तथा अन्य प्रमुख विकिपीडिया के संबद्ध लेखों की श्रेणियों का परीक्षण करता है और उपयोगकर्ता की समीक्षा एवं पुष्टि के पश्चात वैध हिंदी श्रेणियाँ सुरक्षित रूप से जोड़ता है।</p>');
+
+            // === द्वि-भाग नेविगेशन (भाग 1: मुख्य उपकरण | भाग 2: सह उपकरण) ===
+            parts.push('<div id="catsync-tabs" class="catsync-tabs" role="tablist">');
+            parts.push('<button id="catsync-tab-main" type="button" role="tab" aria-selected="true" class="catsync-tab-btn catsync-tab-active" data-catsync-tab="main">भाग 1: मुख्य उपकरण (श्रेणी समन्वयक)</button>');
+            parts.push('<button id="catsync-tab-helpers" type="button" role="tab" aria-selected="false" class="catsync-tab-btn" data-catsync-tab="helpers">भाग 2: सह उपकरण एवं निर्यात <span id="catsync-helpers-badge" class="catsync-tab-badge" style="display:none;">0</span></button>');
+            parts.push('</div>');
+
+            // === भाग 1: मुख्य उपकरण ===
+            parts.push('<div id="catsync-panel-main">');
 
             // === Tool 6: सत्र पुनर्स्थापना बैनर ===
             parts.push('<div id="catsync-session-banner" class="catsync-banner" style="display:none;">');
@@ -4301,14 +4359,12 @@
             parts.push('</div>');
             parts.push('</div>');
 
-            // === मुख्य क्रिया बटन एवं निर्यात ===
+            // === मुख्य क्रिया बटन (भाग 1) ===
             parts.push('<div class="catsync-btn-row">');
             parts.push('<button id="catsync-start" type="button" class="mw-ui-button mw-ui-progressive" style="padding:8px 20px; cursor:pointer; font-weight:bold; font-size:14px;">प्रक्रिया प्रारंभ करें</button>');
             parts.push('<button id="catsync-stop" type="button" class="mw-ui-button mw-ui-destructive" style="padding:8px 20px; cursor:pointer; font-weight:bold; font-size:14px; display:none;">प्रक्रिया रोकें</button>');
             parts.push('<button id="catsync-copy-log" type="button" class="mw-ui-button" style="padding:8px 14px; cursor:pointer; margin-left:auto; font-size:12px;">लॉग प्रतिलिपि करें</button>');
-            parts.push('<button id="catsync-export-wikitext" type="button" class="mw-ui-button" style="padding:6px 10px; cursor:pointer; font-size:12px;">Wikitext निर्यात</button>');
-            parts.push('<button id="catsync-export-csv" type="button" class="mw-ui-button" style="padding:6px 10px; cursor:pointer; font-size:12px;">CSV निर्यात</button>');
-            parts.push('<button id="catsync-export-json" type="button" class="mw-ui-button" style="padding:6px 10px; cursor:pointer; font-size:12px;">JSON निर्यात</button>');
+            parts.push('<button id="catsync-open-helpers-btn" type="button" class="mw-ui-button" style="padding:8px 12px; cursor:pointer; font-size:12px;">सह उपकरण खोलें →</button>');
             parts.push('</div>');
 
             // === प्रगति पट्टी और आँकड़े ===
@@ -4345,6 +4401,38 @@
             parts.push('<button id="catsync-review-save" type="button" class="mw-ui-button mw-ui-progressive" style="font-weight:bold;">सहेजें (पुष्टि करें)</button>');
             parts.push('<button id="catsync-review-skip" type="button" class="mw-ui-button">छोड़ें</button>');
             parts.push('</div>');
+            parts.push('</div>');
+
+            // === प्रणाली लॉग बॉक्स (भाग 1 के भीतर) ===
+            parts.push('<div style="margin-top:12px;">');
+            parts.push('<div style="font-weight:bold; font-size:12px; color:#54595d; margin-bottom:4px;">प्रणाली लॉग:</div>');
+            parts.push('<div id="catsync-log" style="background:#fff; border:1px solid #c8ccd1; padding:12px; max-height:450px; overflow-y:auto; font-family:monospace; font-size:13px; line-height:1.6; border-radius:3px;">');
+            parts.push('<em style="color:#72777d;">कार्यवाही का विवरण यहाँ प्रदर्शित होगा...</em>');
+            parts.push('</div>');
+            parts.push('</div>');
+            parts.push('</div>'); // end #catsync-panel-main
+
+            // === भाग 2: सह उपकरण एवं निर्यात (आवश्यकता पड़ने पर ही खोलें) ===
+            parts.push('<div id="catsync-panel-helpers" style="display:none;">');
+            parts.push('<div class="catsync-section" style="background:#f8f9fa;">');
+            parts.push('<div class="catsync-flex-between">');
+            parts.push('<div><strong>सह उपकरण केंद्र:</strong> अनुपलब्ध श्रेणी निर्माण, श्रेणी स्वास्थ्य जांच, रिपोर्ट निर्यात एवं कस्टम अनदेखी सूची।</div>');
+            parts.push('<button id="catsync-back-main-btn" type="button" class="mw-ui-button" style="font-size:12px;">← मुख्य उपकरण पर लौटें</button>');
+            parts.push('</div>');
+            parts.push('<div class="catsync-btn-row" style="margin-top:10px;">');
+            parts.push('<button id="catsync-export-wikitext" type="button" class="mw-ui-button" style="padding:6px 12px; cursor:pointer; font-size:12px;">Wikitext निर्यात</button>');
+            parts.push('<button id="catsync-export-csv" type="button" class="mw-ui-button" style="padding:6px 12px; cursor:pointer; font-size:12px;">CSV निर्यात</button>');
+            parts.push('<button id="catsync-export-json" type="button" class="mw-ui-button" style="padding:6px 12px; cursor:pointer; font-size:12px;">JSON निर्यात</button>');
+            parts.push('</div>');
+            parts.push('</div>');
+
+            // Tool 6: Export Preview Panel
+            parts.push('<div id="catsync-export-panel" class="catsync-section" style="margin-top:10px; display:none;">');
+            parts.push('<div class="catsync-section-title">');
+            parts.push('<span>उपकरण 6: निर्यात आउटपुट (<span id="catsync-export-format-label"></span>)</span>');
+            parts.push('<button id="catsync-export-copy-btn" type="button" class="mw-ui-button" style="font-size:12px;">आउटपुट कॉपी करें</button>');
+            parts.push('</div>');
+            parts.push('<textarea id="catsync-export-output" rows="6" readonly class="catsync-textarea catsync-textarea-mono"></textarea>');
             parts.push('</div>');
 
             // === सह उपकरण 2, 3, 7 ===
@@ -4396,23 +4484,7 @@
             parts.push('</div>');
 
             parts.push('</div>'); // end helper-grid
-
-            // Tool 6: Export Preview Panel
-            parts.push('<div id="catsync-export-panel" class="catsync-section" style="margin-top:14px; display:none;">');
-            parts.push('<div class="catsync-section-title">');
-            parts.push('<span>उपकरण 6: निर्यात आउटपुट (<span id="catsync-export-format-label"></span>)</span>');
-            parts.push('<button id="catsync-export-copy-btn" type="button" class="mw-ui-button" style="font-size:12px;">आउटपुट कॉपी करें</button>');
-            parts.push('</div>');
-            parts.push('<textarea id="catsync-export-output" rows="6" readonly class="catsync-textarea catsync-textarea-mono"></textarea>');
-            parts.push('</div>');
-
-            // === प्रणाली लॉग बॉक्स ===
-            parts.push('<div style="margin-top:12px;">');
-            parts.push('<div style="font-weight:bold; font-size:12px; color:#54595d; margin-bottom:4px;">प्रणाली लॉग:</div>');
-            parts.push('<div id="catsync-log" style="background:#fff; border:1px solid #c8ccd1; padding:12px; max-height:450px; overflow-y:auto; font-family:monospace; font-size:13px; line-height:1.6; border-radius:3px;">');
-            parts.push('<em style="color:#72777d;">कार्यवाही का विवरण यहाँ प्रदर्शित होगा...</em>');
-            parts.push('</div>');
-            parts.push('</div>');
+            parts.push('</div>'); // end #catsync-panel-helpers
 
             parts.push('</div>'); // end #catsync-root
             return parts.join('\n');
@@ -5462,6 +5534,7 @@
             var plainLogEntries = [];
             var lastBatchResults = [];
             var foreignApiCache = Object.create(null);
+            var healthBadgeCount = 0;
 
             function abortableSleep(ms) {
                 if (typeof opts.sleepFn === 'function') {
@@ -5780,6 +5853,36 @@
             // Wire helper panel handlers (Tools 2, 3, 7)
             helperPanels.initHandlers(function () { return apiClient; }, getUsername);
 
+            function switchTab(tabName) {
+                var showHelpers = (tabName === 'helpers');
+                $('#catsync-panel-main').toggle(!showHelpers);
+                $('#catsync-panel-helpers').toggle(showHelpers);
+                $('#catsync-tab-main')
+                    .toggleClass('catsync-tab-active', !showHelpers)
+                    .attr('aria-selected', String(!showHelpers));
+                $('#catsync-tab-helpers')
+                    .toggleClass('catsync-tab-active', showHelpers)
+                    .attr('aria-selected', String(showHelpers));
+            }
+
+            function updateHelpersBadge() {
+                var missingCount = Object.keys(helperPanels.getMissingFrequencyMap() || {}).length;
+                var totalBadge = missingCount + healthBadgeCount;
+                var badgeEl = $('#catsync-helpers-badge');
+                if (totalBadge > 0) {
+                    badgeEl.text(totalBadge).show();
+                } else {
+                    badgeEl.text('0').hide();
+                }
+            }
+
+            $('#catsync-tab-main, #catsync-back-main-btn').on('click', function () {
+                switchTab('main');
+            });
+            $('#catsync-tab-helpers, #catsync-open-helpers-btn').on('click', function () {
+                switchTab('helpers');
+            });
+
             // Pre-fill ?targetpage=
             var urlTargetPage = mwObj.util && typeof mwObj.util.getParamValue === 'function'
                 ? mwObj.util.getParamValue('targetpage')
@@ -5805,6 +5908,7 @@
                         }
                         if (s.missingFrequency) {
                             helperPanels.setMissingFrequencyMap(s.missingFrequency);
+                            updateHelpersBadge();
                         }
                         updateLineCount();
                         notify('पिछला सत्र सफलतापूर्वक पुनर्स्थापित किया गया।', 'success');
@@ -6087,6 +6191,8 @@
                 var stopBtn = $('#catsync-stop');
                 $('#catsync-log').empty();
                 plainLogEntries = [];
+                healthBadgeCount = 0;
+                updateHelpersBadge();
 
                 isStopRequested = false;
                 setMutatingControlsDisabled(true);
@@ -6148,6 +6254,7 @@
 
                             if (Array.isArray(analysis.missingInHindi) && analysis.missingInHindi.length > 0) {
                                 helperPanels.recordMissingCategories(analysis.missingInHindi);
+                                updateHelpersBadge();
                                 if (settings.showMissing) {
                                     var mNames = analysis.missingInHindi.map(function (m) {
                                         return typeof m === 'string' ? m : m.foreignTitle;
@@ -6158,6 +6265,8 @@
 
                             if (analysis.healthAudit && Array.isArray(analysis.healthAudit.issues) && analysis.healthAudit.issues.length > 0) {
                                 helperPanels.renderHealthAudit(analysis);
+                                healthBadgeCount += analysis.healthAudit.issues.length;
+                                updateHelpersBadge();
                             }
 
                             if (analysis.status === 'skipped' || analysis.status === 'blocked') {

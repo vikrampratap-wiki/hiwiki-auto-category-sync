@@ -280,4 +280,105 @@ describe('Tier 5 — Adversarial Coverage Hardening', function () {
             env.cleanup();
         }
     });
+
+    it('T5.7 recovers transparently from persistent Wikidata wdqs1017 maxlag during live batch prefilter and sync', async function () {
+        var fixtures = harness.createRealisticHindiFixtures();
+        var env = harness.createCatSyncEnvironment({ fixtures: fixtures });
+        try {
+            var app = await env.loadAndMountApp();
+            var $ = env.$;
+
+            // Wrap ForeignApi so every www.wikidata.org GET with maxlag rejects with real wdqs1017 error
+            var OrigForeign = env.mw.ForeignApi;
+            env.mw.ForeignApi = function (url, ctorOpts) {
+                var inst = new OrigForeign(url, ctorOpts);
+                if (String(url).indexOf('wikidata.org') !== -1) {
+                    var origGet = inst.get;
+                    inst.get = function (params, ajaxOpts) {
+                        if (params && params.maxlag !== undefined) {
+                            return Promise.reject({
+                                code: 'maxlag',
+                                error: { code: 'maxlag', info: 'Waiting for wdqs1017: 6.5666666666667 seconds lagged.' }
+                            });
+                        }
+                        return origGet(params, ajaxOpts);
+                    };
+                }
+                return inst;
+            };
+
+            // Re-init app with wrapped mw.ForeignApi
+            $('#mw-content-text').empty();
+            app.initCatSyncApp({
+                mw: env.mw,
+                jQuery: $,
+                window: env.window,
+                document: env.document,
+                navigator: env.window.navigator,
+                localStorage: env.window.localStorage,
+                fetch: env.window.fetch
+            });
+
+            $('#catsync-input').val('भारत');
+            $('#catsync-delay').val('1');
+            $('#catsync-start').trigger('click');
+
+            await env.waitForCondition(function () {
+                return $('#catsync-review-panel').css('display') !== 'none';
+            });
+            $('#catsync-review-save').trigger('click');
+
+            await env.waitForCondition(function () {
+                return $('#catsync-start').prop('disabled') === false && Number($('#stat-done').text()) === 1;
+            });
+
+            assert.equal(env.edits.length, 1, 'Sync must complete despite persistent wdqs1017 lag on Wikidata');
+            assert.equal(env.edits[0].maxlag, 5, 'Write edit must still send maxlag=5');
+        } finally {
+            env.cleanup();
+        }
+    });
+
+    it('T5.8 separates Main Tool and Companion Helpers into two tabs shown only when requested', async function () {
+        var env = harness.createCatSyncEnvironment();
+        try {
+            await env.loadAndMountApp();
+            var $ = env.$;
+
+            // Initially Part 1 (Main Tool) is visible and Part 2 (Companion Helpers) is hidden
+            assert.notEqual($('#catsync-panel-main').css('display'), 'none');
+            assert.equal($('#catsync-panel-helpers').css('display'), 'none');
+            assert.equal($('#catsync-tab-main').attr('aria-selected'), 'true');
+            assert.equal($('#catsync-tab-helpers').attr('aria-selected'), 'false');
+
+            // Clicking Tab 2 reveals Companion Helpers and hides Main Tool
+            $('#catsync-tab-helpers').trigger('click');
+            assert.equal($('#catsync-panel-main').css('display'), 'none');
+            assert.notEqual($('#catsync-panel-helpers').css('display'), 'none');
+            assert.equal($('#catsync-tab-helpers').attr('aria-selected'), 'true');
+
+            // Clicking back button restores Main Tool and hides Companion Helpers
+            $('#catsync-back-main-btn').trigger('click');
+            assert.notEqual($('#catsync-panel-main').css('display'), 'none');
+            assert.equal($('#catsync-panel-helpers').css('display'), 'none');
+
+            // Running a page with missing category updates the helpers badge count
+            $('#catsync-auto-prefilter').prop('checked', false);
+            $('#catsync-input').val('1857 का विद्रोह');
+            $('#catsync-start').trigger('click');
+
+            await env.waitForCondition(function () {
+                return $('#catsync-review-panel').css('display') !== 'none';
+            });
+            assert.notEqual($('#catsync-helpers-badge').css('display'), 'none');
+            assert.equal($('#catsync-helpers-badge').text(), '1');
+
+            $('#catsync-review-skip').trigger('click');
+            await env.waitForCondition(function () {
+                return $('#catsync-start').prop('disabled') === false;
+            });
+        } finally {
+            env.cleanup();
+        }
+    });
 });

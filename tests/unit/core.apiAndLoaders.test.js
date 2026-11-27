@@ -260,3 +260,65 @@ test('batchLoaders supports pagination, template colon regex, logged-out guard, 
     });
     assert.deepEqual(spTitles, ['भारत']);
 });
+
+test('apiClient bypasses persistent wdqs1017 maxlag on read-only GET while keeping maxlag=5 on edits', async function () {
+    var fixtures = mockMwMod.createRealisticHindiFixtures();
+    var env = mockMwMod.createMockMw(fixtures);
+    var origWdGet = env.wdApi.get;
+    var wdGetAttempts = 0;
+
+    env.wdApi.get = function (params, ajaxOpts) {
+        wdGetAttempts++;
+        if (params && params.maxlag !== undefined) {
+            return Promise.reject({
+                code: 'maxlag',
+                error: { code: 'maxlag', info: 'Waiting for wdqs1017: 6.5666666666667 seconds lagged.' }
+            });
+        }
+        return origWdGet(params, ajaxOpts);
+    };
+
+    var origHiPost = env.hiApi.postWithEditToken;
+    var writeLagCalls = 0;
+    var writeSleeps = [];
+    env.hiApi.postWithEditToken = function (params, ajaxOpts) {
+        writeLagCalls++;
+        if (writeLagCalls === 1) {
+            return Promise.reject({
+                code: 'maxlag',
+                error: { code: 'maxlag', info: 'Waiting for db1102: 6.2 seconds lagged.' }
+            });
+        }
+        return origHiPost(params, ajaxOpts);
+    };
+
+    var client = apiClientMod.createApiClient({
+        hiApi: env.hiApi,
+        wdApi: env.wdApi,
+        getForeignApi: env.getForeignApi,
+        baseRetryDelayMs: 50,
+        maxRetries: 3,
+        sleepFn: async function (ms) { writeSleeps.push(ms); }
+    });
+
+    // First read triggers wdqs1017 bypass without stalling; second read skips maxlag immediately during 60s window
+    var ent1 = await client.fetchWikidataEntitiesByQids(['Q668'], 'enwiki');
+    var ent2 = await client.fetchWikidataCategoryMappings('enwiki', ['Category:India'], new Map());
+    assert.ok(ent1.Q668 && ent1.Q668.sitelinks.enwiki);
+    assert.equal(ent2['Category:India'].hiTitle, 'श्रेणी:भारत');
+    assert.equal(wdGetAttempts, 3, 'First call tries maxlag=5 then bypasses; second skips maxlag automatically');
+
+    // Write edits must still enforce maxlag=5 and wait out parsed lag seconds cleanly
+    var editRes = await client.editPage({
+        title: 'भारत',
+        text: 'अद्यतन पाठ',
+        basetimestamp: '2026-11-20T10:00:00Z',
+        starttimestamp: '2026-11-27T15:00:00Z',
+        summary: 'test',
+        minor: false
+    });
+    assert.equal(editRes.result, 'Success');
+    assert.ok(writeSleeps[0] >= 6500 && writeSleeps[0] <= 10000);
+    var editLog = env.callLog.filter(function (c) { return c.method === 'postWithEditToken'; });
+    assert.equal(editLog[0].params.maxlag, 5);
+});
