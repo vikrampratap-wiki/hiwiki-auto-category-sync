@@ -3,7 +3,8 @@
 var SCRIPT_VERSION = '6.0.0';
 var SCRIPT_PAGE = 'सदस्य:विक्रम प्रताप/AutoWikiLinker.js';
 var TOOL_SUMMARY_TAG = ' ([[' + SCRIPT_PAGE + '|स्वचालित श्रेणी योजक]])';
-var USER_AGENT = 'AutoCategorySync/6.0 (hi.wikipedia.org; ' + SCRIPT_PAGE + ')';
+// HTTP header values (Api-User-Agent) MUST remain strictly ISO-8859-1 / ASCII for XMLHttpRequest.setRequestHeader
+var USER_AGENT = 'AutoCategorySync/6.0 (' + encodeURI('https://hi.wikipedia.org/wiki/' + SCRIPT_PAGE.split(' ').join('_')) + ')';
 var MAX_EDIT_SUMMARY_LENGTH = 500;
 var DEFAULT_MAXLAG = 5;
 var BATCH_SIZE = 50;

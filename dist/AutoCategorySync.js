@@ -13,7 +13,8 @@
         var SCRIPT_VERSION = '6.0.0';
         var SCRIPT_PAGE = 'सदस्य:विक्रम प्रताप/AutoWikiLinker.js';
         var TOOL_SUMMARY_TAG = ' ([[' + SCRIPT_PAGE + '|स्वचालित श्रेणी योजक]])';
-        var USER_AGENT = 'AutoCategorySync/6.0 (hi.wikipedia.org; ' + SCRIPT_PAGE + ')';
+        // HTTP header values (Api-User-Agent) MUST remain strictly ISO-8859-1 / ASCII for XMLHttpRequest.setRequestHeader
+        var USER_AGENT = 'AutoCategorySync/6.0 (' + encodeURI('https://hi.wikipedia.org/wiki/' + SCRIPT_PAGE.split(' ').join('_')) + ')';
         var MAX_EDIT_SUMMARY_LENGTH = 500;
         var DEFAULT_MAXLAG = 5;
         var BATCH_SIZE = 50;
@@ -1858,6 +1859,19 @@
             });
         }
 
+        function sanitizeHttpHeaderValue(val, fallback) {
+            var raw = String(val == null ? '' : val);
+            // XMLHttpRequest.setRequestHeader rejects characters above U+00FF (non-ISO-8859-1) and control chars
+            var clean = raw.replace(/[^\x20-\x7E]+/g, function (seg) {
+                try {
+                    return encodeURIComponent(seg);
+                } catch (e) {
+                    return '';
+                }
+            }).trim();
+            return clean || fallback || 'AutoCategorySync/6.0 (hi.wikipedia.org)';
+        }
+
         function createApiClient(options) {
             var opts = options || {};
             var hiApi = opts.hiApi;
@@ -1865,7 +1879,7 @@
             var getForeignApi = opts.getForeignApi;
             var fetchFn = opts.fetchFn || (typeof fetch === 'function' ? fetch : null);
             var sleepFn = opts.sleepFn || defaultSleep;
-            var userAgent = opts.userAgent || config.USER_AGENT;
+            var userAgent = sanitizeHttpHeaderValue(opts.userAgent || config.USER_AGENT);
             var maxRetries = opts.maxRetries !== undefined ? opts.maxRetries : 3;
             var baseRetryDelayMs = opts.baseRetryDelayMs !== undefined ? opts.baseRetryDelayMs : 500;
             var defaultMaxlag = opts.maxlag !== undefined ? opts.maxlag : config.DEFAULT_MAXLAG;

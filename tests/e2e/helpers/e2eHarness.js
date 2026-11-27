@@ -379,14 +379,27 @@ function createCatSyncEnvironment(options) {
         return out;
     }
 
-    function handleHiGet(params, ajaxOpts, ctorOpts) {
+    function validateAndRecordCall(wiki, method, params, ajaxOpts, ctorOpts) {
+        if (ajaxOpts && ajaxOpts.headers) {
+            var hKeys = Object.keys(ajaxOpts.headers);
+            for (var hi = 0; hi < hKeys.length; hi++) {
+                var hVal = String(ajaxOpts.headers[hKeys[hi]] || '');
+                if (/[^\x00-\xFF]/.test(hVal)) {
+                    throw new TypeError("Failed to execute 'setRequestHeader' on 'XMLHttpRequest': String contains non ISO-8859-1 code point.");
+                }
+            }
+        }
         callLog.push({
-            wiki: 'hiwiki',
-            method: 'get',
+            wiki: wiki,
+            method: method,
             params: cloneJson(params),
             ajaxOpts: ajaxOpts || null,
             ctorOpts: ctorOpts || null
         });
+    }
+
+    function handleHiGet(params, ajaxOpts, ctorOpts) {
+        validateAndRecordCall('hiwiki', 'get', params, ajaxOpts, ctorOpts);
 
         var errSpec = maybeShiftTransientError('hiwiki', params);
         if (errSpec) {
@@ -564,13 +577,7 @@ function createCatSyncEnvironment(options) {
     }
 
     function handleHiPost(params, ajaxOpts, ctorOpts) {
-        callLog.push({
-            wiki: 'hiwiki',
-            method: 'postWithEditToken',
-            params: cloneJson(params),
-            ajaxOpts: ajaxOpts || null,
-            ctorOpts: ctorOpts || null
-        });
+        validateAndRecordCall('hiwiki', 'postWithEditToken', params, ajaxOpts, ctorOpts);
 
         var errSpec = maybeShiftTransientError('hiwiki', params);
         if (errSpec) {
@@ -642,13 +649,7 @@ function createCatSyncEnvironment(options) {
     }
 
     function handleWdGet(params, ajaxOpts, ctorOpts) {
-        callLog.push({
-            wiki: 'wikidatawiki',
-            method: 'get',
-            params: cloneJson(params),
-            ajaxOpts: ajaxOpts || null,
-            ctorOpts: ctorOpts || null
-        });
+        validateAndRecordCall('wikidatawiki', 'get', params, ajaxOpts, ctorOpts);
 
         var errSpec = maybeShiftTransientError('wikidatawiki', params);
         if (errSpec) {
@@ -713,13 +714,7 @@ function createCatSyncEnvironment(options) {
     }
 
     function handleWdPost(params, ajaxOpts, ctorOpts) {
-        callLog.push({
-            wiki: 'wikidatawiki',
-            method: 'postWithEditToken',
-            params: cloneJson(params),
-            ajaxOpts: ajaxOpts || null,
-            ctorOpts: ctorOpts || null
-        });
+        validateAndRecordCall('wikidatawiki', 'postWithEditToken', params, ajaxOpts, ctorOpts);
 
         var errSpec = maybeShiftTransientError('wikidatawiki', params);
         if (errSpec) {
@@ -757,13 +752,7 @@ function createCatSyncEnvironment(options) {
 
         return {
             get: function (params, ajaxOpts) {
-                callLog.push({
-                    wiki: site,
-                    method: 'get',
-                    params: cloneJson(params),
-                    ajaxOpts: ajaxOpts || null,
-                    ctorOpts: ctorOpts || null
-                });
+                validateAndRecordCall(site, 'get', params, ajaxOpts, ctorOpts);
 
                 var errSpec = maybeShiftTransientError(site, params);
                 if (errSpec) {

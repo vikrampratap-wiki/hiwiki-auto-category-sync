@@ -37,7 +37,19 @@ test('apiClient injects maxlag=5, Api-User-Agent, and paginates clcontinue compl
     env.callLog.forEach(function (c) {
         assert.equal(c.params.maxlag, 5);
         assert.ok(c.ajaxOpts && c.ajaxOpts.headers['Api-User-Agent'].includes('AutoCategorySync'));
+        assert.ok(/^[\x20-\x7E]+$/.test(c.ajaxOpts.headers['Api-User-Agent']), 'Api-User-Agent must contain strictly printable ASCII/ISO-8859-1 chars');
     });
+
+    // Passing non-ISO-8859-1 Unicode in userAgent option must sanitize cleanly so XMLHttpRequest.setRequestHeader never throws
+    var unicodeClient = apiClientMod.createApiClient({
+        hiApi: env.hiApi,
+        wdApi: env.wdApi,
+        getForeignApi: env.getForeignApi,
+        userAgent: 'AutoCategorySync/6.0 (सदस्य:विक्रम प्रताप/AutoWikiLinker.js)',
+        sleepFn: async function () {}
+    });
+    var pg2 = await unicodeClient.fetchPageFullData('भारत');
+    assert.equal(pg2.title, 'भारत');
 });
 
 test('apiClient retries HTTP 429 and maxlag with exponential backoff, and rejects editconflict immediately', async function () {

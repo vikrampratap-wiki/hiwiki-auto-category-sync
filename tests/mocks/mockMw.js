@@ -473,8 +473,21 @@ function createMockMw(customFixtures) {
         return out;
     }
 
+    function validateAndRecordCall(wiki, method, params, ajaxOpts) {
+        if (ajaxOpts && ajaxOpts.headers) {
+            var hKeys = Object.keys(ajaxOpts.headers);
+            for (var hi = 0; hi < hKeys.length; hi++) {
+                var hVal = String(ajaxOpts.headers[hKeys[hi]] || '');
+                if (/[^\x00-\xFF]/.test(hVal)) {
+                    throw new TypeError("Failed to execute 'setRequestHeader' on 'XMLHttpRequest': String contains non ISO-8859-1 code point.");
+                }
+            }
+        }
+        callLog.push({ wiki: wiki, method: method, params: cloneObj(params), ajaxOpts: ajaxOpts || null });
+    }
+
     function handleHiGet(params, ajaxOpts) {
-        callLog.push({ wiki: 'hiwiki', method: 'get', params: cloneObj(params), ajaxOpts: ajaxOpts || null });
+        validateAndRecordCall('hiwiki', 'get', params, ajaxOpts);
 
         var errSpec = maybeShiftTransientError('hiwiki', params);
         if (errSpec) {
@@ -636,7 +649,7 @@ function createMockMw(customFixtures) {
     }
 
     function handleHiPost(params, ajaxOpts) {
-        callLog.push({ wiki: 'hiwiki', method: 'postWithEditToken', params: cloneObj(params), ajaxOpts: ajaxOpts || null });
+        validateAndRecordCall('hiwiki', 'postWithEditToken', params, ajaxOpts);
 
         var errSpec = maybeShiftTransientError('hiwiki', params);
         if (errSpec) {
@@ -683,7 +696,7 @@ function createMockMw(customFixtures) {
     }
 
     function handleWdGet(params, ajaxOpts) {
-        callLog.push({ wiki: 'wikidatawiki', method: 'get', params: cloneObj(params), ajaxOpts: ajaxOpts || null });
+        validateAndRecordCall('wikidatawiki', 'get', params, ajaxOpts);
 
         var errSpec = maybeShiftTransientError('wikidatawiki', params);
         if (errSpec) {
@@ -752,7 +765,7 @@ function createMockMw(customFixtures) {
     }
 
     function handleWdPost(params, ajaxOpts) {
-        callLog.push({ wiki: 'wikidatawiki', method: 'postWithEditToken', params: cloneObj(params), ajaxOpts: ajaxOpts || null });
+        validateAndRecordCall('wikidatawiki', 'postWithEditToken', params, ajaxOpts);
 
         if (params.action === 'wbsetsitelink') {
             var ent = wdEntities[params.id];
@@ -787,7 +800,7 @@ function createMockMw(customFixtures) {
 
         return {
             get: function (params, ajaxOpts) {
-                callLog.push({ wiki: site, method: 'get', params: cloneObj(params), ajaxOpts: ajaxOpts || null });
+                validateAndRecordCall(site, 'get', params, ajaxOpts);
 
                 var errSpec = maybeShiftTransientError(site, params);
                 if (errSpec) {
