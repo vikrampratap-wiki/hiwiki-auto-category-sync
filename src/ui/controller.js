@@ -257,6 +257,7 @@ function initCatSyncApp(options) {
         window: win,
         document: doc,
         navigator: nav,
+        config: config,
         categoryFilter: categoryFilter,
         healthAudit: healthAudit,
         wikitext: wikitextMod,

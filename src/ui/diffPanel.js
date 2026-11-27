@@ -122,6 +122,8 @@ function createDiffPanel(jQuery, mw, deps) {
         }
 
         var nextText = workingText;
+        var effectiveAdded = selectedCats;
+        var effectiveDefaultSort = defaultSortVal || null;
         if (selectedCats.length > 0 || defaultSortVal) {
             if (typeof wikitextMod.insertCategoriesMosOrder === 'function') {
                 var insRes = wikitextMod.insertCategoriesMosOrder(workingText, selectedCats, {
@@ -129,6 +131,12 @@ function createDiffPanel(jQuery, mw, deps) {
                     defaultSort: defaultSortVal || null
                 });
                 nextText = insRes.wikitext;
+                if (Array.isArray(insRes.added)) {
+                    effectiveAdded = insRes.added;
+                }
+                if (insRes.defaultSortAdded !== undefined) {
+                    effectiveDefaultSort = insRes.defaultSortAdded;
+                }
             } else {
                 var catLines = selectedCats.map(function (c) { return '[[' + c + ']]'; }).join('\n');
                 nextText = workingText ? (workingText + '\n' + catLines) : catLines;
@@ -137,12 +145,15 @@ function createDiffPanel(jQuery, mw, deps) {
 
         var summary = '';
         if (typeof wikitextMod.buildEditSummary === 'function') {
-            summary = wikitextMod.buildEditSummary(selectedCats, selectedWikis, {
+            summary = wikitextMod.buildEditSummary(effectiveAdded, selectedWikis, {
                 removedTemplates: removedTemplates,
-                healthFixes: healthFixesApplied
+                healthFixes: healthFixesApplied,
+                defaultSort: effectiveDefaultSort
             });
         } else {
-            summary = 'श्रेणियाँ (' + selectedCats.length + ') जोड़ी गईं ' + (selectedWikis.join(', ') || 'विकिपीडिया') + ' से';
+            var countLabel = effectiveAdded.length === 1 ? '1 श्रेणी जोड़ी गई' : (effectiveAdded.length + ' श्रेणियाँ जोड़ी गईं');
+            var srcText = selectedWikis.length > 0 ? (selectedWikis.join(', ') + ' विकिपीडिया से ') : '';
+            summary = srcText + countLabel + ' ([[सदस्य:विक्रम प्रताप/AutoWikiLinker.js|स्वचालित श्रेणी योजक]])';
         }
 
         var diffLines = typeof wikitextMod.computeLineDiff === 'function'

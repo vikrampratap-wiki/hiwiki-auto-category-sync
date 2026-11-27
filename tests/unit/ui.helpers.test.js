@@ -154,11 +154,17 @@ function createInjectedCoreStubs(overrides) {
         },
         buildEditSummary: function (added, sources, opts) {
             var o = opts || {};
-            var extra = (o.removedTemplates && o.removedTemplates.length)
-                ? (' [रखरखाव साँचा हटाया (' + o.removedTemplates.join(', ') + ')]')
-                : '';
-            return 'श्रेणियाँ (' + added.length + ') जोड़ी गईं ' + (sources.join(', ') || 'अंग्रेजी') + ' विकिपीडिया से: ' +
-                added.map(function (c) { return '[[' + c + ']]'; }).join(', ') + extra;
+            var countStr = added.length === 1 ? '1 श्रेणी जोड़ी गई' : (added.length + ' श्रेणियाँ जोड़ी गईं');
+            var srcStr = (Array.isArray(sources) && sources.length) ? (sources.join(' व ') + ' विकिपीडिया से ') : '';
+            var extras = [];
+            if (o.defaultSort) { extras.push('DEFAULTSORT जोड़ा (' + o.defaultSort + ')'); }
+            if (o.removedTemplates && o.removedTemplates.length) {
+                extras.push('साँचा ' + o.removedTemplates.map(function (t) { return '{{' + t + '}}'; }).join(', ') + ' हटाया');
+            }
+            var extraPart = extras.length ? ('; ' + extras.join('; ')) : '';
+            return srcStr + countStr + ': ' +
+                added.map(function (c) { return '[[:' + c + ']]'; }).join(', ') + extraPart +
+                ' ([[सदस्य:विक्रम प्रताप/AutoWikiLinker.js|स्वचालित श्रेणी योजक]])';
         },
         computeLineDiff: function (oldText, newText) {
             var o = String(oldText || '').split('\n');

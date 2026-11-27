@@ -362,11 +362,14 @@ function insertCategoriesMosOrder(wikitext, newCategories, options) {
         return {
             wikitext: text,
             added: [],
+            defaultSortAdded: null,
             reusedNoinclude: false,
             docSubpageRecommended: docSubpageRecommended,
             warnings: warnings
         };
     }
+
+    var defaultSortAdded = dsToInsert ? opts.defaultSort.trim() : null;
 
     var catBlock = added.map(function (c) { return '[[' + c + ']]'; }).join('\n');
     var reusedNoinclude = false;
@@ -430,6 +433,7 @@ function insertCategoriesMosOrder(wikitext, newCategories, options) {
         return {
             wikitext: resultText,
             added: added,
+            defaultSortAdded: defaultSortAdded,
             reusedNoinclude: reusedNoinclude,
             docSubpageRecommended: docSubpageRecommended,
             warnings: warnings
@@ -485,6 +489,7 @@ function insertCategoriesMosOrder(wikitext, newCategories, options) {
     return {
         wikitext: resultText,
         added: added,
+        defaultSortAdded: defaultSortAdded,
         reusedNoinclude: reusedNoinclude,
         docSubpageRecommended: docSubpageRecommended,
         warnings: warnings
@@ -651,68 +656,116 @@ function applyHealthFixes(wikitext, fixes) {
     };
 }
 
+function formatSourceWikiClause(sourceWikiNames) {
+    var raw = Array.isArray(sourceWikiNames) ? sourceWikiNames : [];
+    var unique = [];
+    var seen = Object.create(null);
+    for (var i = 0; i < raw.length; i++) {
+        var name = String(raw[i] || '').trim();
+        if (name && !Object.prototype.hasOwnProperty.call(seen, name)) {
+            seen[name] = true;
+            unique.push(name);
+        }
+    }
+    if (unique.length === 0) {
+        return '';
+    }
+    if (unique.length === 1) {
+        return unique[0] + ' विकिपीडिया से';
+    }
+    if (unique.length === 2) {
+        return unique[0] + ' व ' + unique[1] + ' विकिपीडिया से';
+    }
+    return unique.slice(0, unique.length - 1).join(', ') + ' व ' + unique[unique.length - 1] + ' विकिपीडिया से';
+}
+
 function buildEditSummary(addedCategories, sourceWikiNames, options) {
     var opts = options || {};
     var maxLen = opts.maxLength || config.MAX_EDIT_SUMMARY_LENGTH || 500;
-    var added = Array.isArray(addedCategories) ? addedCategories : [];
-    var sources = Array.isArray(sourceWikiNames) && sourceWikiNames.length > 0
-        ? sourceWikiNames
-        : ['अंग्रेजी'];
+    var defaultToolTag = config.TOOL_SUMMARY_TAG || ' ([[सदस्य:विक्रम प्रताप/AutoWikiLinker.js|स्वचालित श्रेणी योजक]])';
+    var toolTag = opts.includeToolLink === false
+        ? ''
+        : (typeof opts.toolTag === 'string' ? opts.toolTag : defaultToolTag);
+
+    var rawAdded = Array.isArray(addedCategories) ? addedCategories : [];
+    var links = [];
+    var seenLinks = Object.create(null);
+    for (var a = 0; a < rawAdded.length; a++) {
+        var norm = normalizeNewCategoryTitle(rawAdded[a]) || String(rawAdded[a] || '').trim();
+        if (norm && !Object.prototype.hasOwnProperty.call(seenLinks, norm)) {
+            seenLinks[norm] = true;
+            links.push('[[:' + norm + ']]');
+        }
+    }
 
     var extras = [];
+    if (typeof opts.defaultSort === 'string' && opts.defaultSort.trim()) {
+        extras.push('DEFAULTSORT जोड़ा (' + opts.defaultSort.trim() + ')');
+    }
     if (Array.isArray(opts.removedTemplates) && opts.removedTemplates.length > 0) {
-        extras.push('रखरखाव साँचा हटाया (' + opts.removedTemplates.join(', ') + ')');
+        var tplNames = opts.removedTemplates.map(function (t) { return '{{' + String(t || '').trim() + '}}'; });
+        extras.push(
+            tplNames.length === 1
+                ? ('साँचा ' + tplNames[0] + ' हटाया')
+                : ('रखरखाव साँचे (' + tplNames.join(', ') + ') हटाए')
+        );
     }
     if (Array.isArray(opts.healthFixes) && opts.healthFixes.length > 0) {
-        extras.push('श्रेणी सुधार (' + opts.healthFixes.length + ')');
+        extras.push('श्रेणी स्वास्थ्य सुधार (' + opts.healthFixes.length + ')');
     }
-    var extraSuffix = extras.length > 0 ? (' [' + extras.join('; ') + ']') : '';
+    var extraPart = extras.length > 0 ? ('; ' + extras.join('; ')) : '';
 
-    if (added.length === 0) {
-        var fallbackSummary = extras.length > 0
-            ? ('श्रेणी रखरखाव अद्यतन: ' + extras.join('; '))
-            : 'श्रेणी समन्वयन अद्यतन';
-        if (fallbackSummary.length > maxLen) {
-            return fallbackSummary.slice(0, maxLen - 3) + '...';
+    function clampWithToolTag(bodyText) {
+        if (!toolTag || maxLen < toolTag.length + 1) {
+            return bodyText.slice(0, maxLen);
         }
-        return fallbackSummary;
+        var budget = maxLen - toolTag.length;
+        if (bodyText.length <= budget) {
+            return bodyText + toolTag;
+        }
+        if (budget <= 3) {
+            return toolTag.slice(0, maxLen);
+        }
+        return bodyText.slice(0, budget - 3).replace(/\s+$/, '') + '...' + toolTag;
     }
 
-    var prefix = 'श्रेणियाँ (' + added.length + ') जोड़ी गईं ' + sources.join(', ') + ' विकिपीडिया से: ';
-    var links = added.map(function (c) {
-        var norm = normalizeNewCategoryTitle(c) || c;
-        return '[[' + norm + ']]';
-    });
+    if (links.length === 0) {
+        var fallbackBody = extras.length > 0 ? extras.join('; ') : 'श्रेणी समन्वयन अद्यतन';
+        return clampWithToolTag(fallbackBody);
+    }
 
-    var fullSummary = prefix + links.join(', ') + extraSuffix;
+    var sourceClause = formatSourceWikiClause(sourceWikiNames);
+    var countVerb = links.length === 1 ? '1 श्रेणी जोड़ी गई' : (links.length + ' श्रेणियाँ जोड़ी गईं');
+    var baseAction = (sourceClause ? (sourceClause + ' ') : '') + countVerb;
+    var prefix = baseAction + ': ';
+
+    var fullSummary = prefix + links.join(', ') + extraPart + toolTag;
     if (fullSummary.length <= maxLen) {
         return fullSummary;
     }
 
-    // Truncate cleanly between complete [[...]] tokens without ever splitting a [[...]]
-    var ellipsisSuffix = '... आदि' + extraSuffix;
-    if (prefix.length + ellipsisSuffix.length > maxLen) {
-        ellipsisSuffix = '... आदि';
-        if (prefix.length + ellipsisSuffix.length > maxLen) {
-            return (prefix.trim()).slice(0, maxLen);
+    // Fit complete [[:...]] links backward without ever splitting a link or dropping toolTag
+    var suffixVariants = extraPart ? [extraPart, ''] : [''];
+    for (var sv = 0; sv < suffixVariants.length; sv++) {
+        var activeExtra = suffixVariants[sv];
+        for (var k = links.length - 1; k >= 1; k--) {
+            var omitted = links.length - k;
+            var overflow = '... आदि (+' + omitted + ' अन्य)';
+            var candidate = prefix + links.slice(0, k).join(', ') + overflow + activeExtra + toolTag;
+            if (candidate.length <= maxLen) {
+                return candidate;
+            }
         }
     }
 
-    var packed = '';
-    for (var i = 0; i < links.length; i++) {
-        var candidate = packed ? (packed + ', ' + links[i]) : links[i];
-        if (prefix.length + candidate.length + ellipsisSuffix.length <= maxLen) {
-            packed = candidate;
-        } else {
-            break;
+    // If even 1 link + overflow exceeds maxLen, fall back safely to count-only action + toolTag
+    for (var cv = 0; cv < suffixVariants.length; cv++) {
+        var countOnly = baseAction + suffixVariants[cv] + toolTag;
+        if (countOnly.length <= maxLen) {
+            return countOnly;
         }
     }
-
-    if (!packed) {
-        return (prefix.replace(/:\s*$/, '') + extraSuffix).slice(0, maxLen);
-    }
-
-    return prefix + packed + ellipsisSuffix;
+    return clampWithToolTag(baseAction);
 }
 
 function computeLineDiff(oldText, newText) {

@@ -452,6 +452,7 @@ describe('Tier 3 — Cross-Feature Combinations', function () {
 
             assert.equal(env.edits.length, 1);
             assert.ok(env.edits[0].summary.length <= 500);
+            assert.ok(env.edits[0].summary.indexOf('[[सदस्य:विक्रम प्रताप/AutoWikiLinker.js|स्वचालित श्रेणी योजक]]') !== -1);
             var saved = env.edits[0].text;
             assert.ok(saved.indexOf('[[श्रेणी:दीर्घ श्रेणी नाम परीक्षण विषय क्रमांक 1]]') < saved.indexOf('{{भारत-आधार}}'));
             assert.ok(saved.indexOf('{{भारत-आधार}}') < saved.indexOf('<!-- अंतिम टिप्पणी -->'));

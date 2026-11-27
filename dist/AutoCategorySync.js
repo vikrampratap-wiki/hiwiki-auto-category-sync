@@ -11,14 +11,16 @@
     // === Module: src/core/config.js ===
     __catsyncModules['src/core/config.js'] = (function () {
         var SCRIPT_VERSION = '6.0.0';
-        var USER_AGENT = 'AutoCategorySync/6.0 (hi.wikipedia.org; Special:BlankPage/CatSync)';
+        var SCRIPT_PAGE = 'सदस्य:विक्रम प्रताप/AutoWikiLinker.js';
+        var TOOL_SUMMARY_TAG = ' ([[' + SCRIPT_PAGE + '|स्वचालित श्रेणी योजक]])';
+        var USER_AGENT = 'AutoCategorySync/6.0 (hi.wikipedia.org; ' + SCRIPT_PAGE + ')';
         var MAX_EDIT_SUMMARY_LENGTH = 500;
         var DEFAULT_MAXLAG = 5;
         var BATCH_SIZE = 50;
         var DEFAULT_DELAY_SEC = 3;
 
         var PRIMARY_WIKI_SOURCES = [
-            { site: 'enwiki', code: 'en', name: 'अंग्रेजी', host: 'https://en.wikipedia.org', defaultEnabled: true },
+            { site: 'enwiki', code: 'en', name: 'अंग्रेज़ी', host: 'https://en.wikipedia.org', defaultEnabled: true },
             { site: 'dewiki', code: 'de', name: 'जर्मन', host: 'https://de.wikipedia.org', defaultEnabled: true },
             { site: 'frwiki', code: 'fr', name: 'फ़्रांसीसी', host: 'https://fr.wikipedia.org', defaultEnabled: true },
             { site: 'eswiki', code: 'es', name: 'स्पेनिश', host: 'https://es.wikipedia.org', defaultEnabled: true },
@@ -107,6 +109,8 @@
 
         return {
             SCRIPT_VERSION: SCRIPT_VERSION,
+            SCRIPT_PAGE: SCRIPT_PAGE,
+            TOOL_SUMMARY_TAG: TOOL_SUMMARY_TAG,
             USER_AGENT: USER_AGENT,
             MAX_EDIT_SUMMARY_LENGTH: MAX_EDIT_SUMMARY_LENGTH,
             DEFAULT_MAXLAG: DEFAULT_MAXLAG,
@@ -490,11 +494,14 @@
                 return {
                     wikitext: text,
                     added: [],
+                    defaultSortAdded: null,
                     reusedNoinclude: false,
                     docSubpageRecommended: docSubpageRecommended,
                     warnings: warnings
                 };
             }
+
+            var defaultSortAdded = dsToInsert ? opts.defaultSort.trim() : null;
 
             var catBlock = added.map(function (c) { return '[[' + c + ']]'; }).join('\n');
             var reusedNoinclude = false;
@@ -558,6 +565,7 @@
                 return {
                     wikitext: resultText,
                     added: added,
+                    defaultSortAdded: defaultSortAdded,
                     reusedNoinclude: reusedNoinclude,
                     docSubpageRecommended: docSubpageRecommended,
                     warnings: warnings
@@ -613,6 +621,7 @@
             return {
                 wikitext: resultText,
                 added: added,
+                defaultSortAdded: defaultSortAdded,
                 reusedNoinclude: reusedNoinclude,
                 docSubpageRecommended: docSubpageRecommended,
                 warnings: warnings
@@ -779,68 +788,116 @@
             };
         }
 
+        function formatSourceWikiClause(sourceWikiNames) {
+            var raw = Array.isArray(sourceWikiNames) ? sourceWikiNames : [];
+            var unique = [];
+            var seen = Object.create(null);
+            for (var i = 0; i < raw.length; i++) {
+                var name = String(raw[i] || '').trim();
+                if (name && !Object.prototype.hasOwnProperty.call(seen, name)) {
+                    seen[name] = true;
+                    unique.push(name);
+                }
+            }
+            if (unique.length === 0) {
+                return '';
+            }
+            if (unique.length === 1) {
+                return unique[0] + ' विकिपीडिया से';
+            }
+            if (unique.length === 2) {
+                return unique[0] + ' व ' + unique[1] + ' विकिपीडिया से';
+            }
+            return unique.slice(0, unique.length - 1).join(', ') + ' व ' + unique[unique.length - 1] + ' विकिपीडिया से';
+        }
+
         function buildEditSummary(addedCategories, sourceWikiNames, options) {
             var opts = options || {};
             var maxLen = opts.maxLength || config.MAX_EDIT_SUMMARY_LENGTH || 500;
-            var added = Array.isArray(addedCategories) ? addedCategories : [];
-            var sources = Array.isArray(sourceWikiNames) && sourceWikiNames.length > 0
-                ? sourceWikiNames
-                : ['अंग्रेजी'];
+            var defaultToolTag = config.TOOL_SUMMARY_TAG || ' ([[सदस्य:विक्रम प्रताप/AutoWikiLinker.js|स्वचालित श्रेणी योजक]])';
+            var toolTag = opts.includeToolLink === false
+                ? ''
+                : (typeof opts.toolTag === 'string' ? opts.toolTag : defaultToolTag);
+
+            var rawAdded = Array.isArray(addedCategories) ? addedCategories : [];
+            var links = [];
+            var seenLinks = Object.create(null);
+            for (var a = 0; a < rawAdded.length; a++) {
+                var norm = normalizeNewCategoryTitle(rawAdded[a]) || String(rawAdded[a] || '').trim();
+                if (norm && !Object.prototype.hasOwnProperty.call(seenLinks, norm)) {
+                    seenLinks[norm] = true;
+                    links.push('[[:' + norm + ']]');
+                }
+            }
 
             var extras = [];
+            if (typeof opts.defaultSort === 'string' && opts.defaultSort.trim()) {
+                extras.push('DEFAULTSORT जोड़ा (' + opts.defaultSort.trim() + ')');
+            }
             if (Array.isArray(opts.removedTemplates) && opts.removedTemplates.length > 0) {
-                extras.push('रखरखाव साँचा हटाया (' + opts.removedTemplates.join(', ') + ')');
+                var tplNames = opts.removedTemplates.map(function (t) { return '{{' + String(t || '').trim() + '}}'; });
+                extras.push(
+                    tplNames.length === 1
+                        ? ('साँचा ' + tplNames[0] + ' हटाया')
+                        : ('रखरखाव साँचे (' + tplNames.join(', ') + ') हटाए')
+                );
             }
             if (Array.isArray(opts.healthFixes) && opts.healthFixes.length > 0) {
-                extras.push('श्रेणी सुधार (' + opts.healthFixes.length + ')');
+                extras.push('श्रेणी स्वास्थ्य सुधार (' + opts.healthFixes.length + ')');
             }
-            var extraSuffix = extras.length > 0 ? (' [' + extras.join('; ') + ']') : '';
+            var extraPart = extras.length > 0 ? ('; ' + extras.join('; ')) : '';
 
-            if (added.length === 0) {
-                var fallbackSummary = extras.length > 0
-                    ? ('श्रेणी रखरखाव अद्यतन: ' + extras.join('; '))
-                    : 'श्रेणी समन्वयन अद्यतन';
-                if (fallbackSummary.length > maxLen) {
-                    return fallbackSummary.slice(0, maxLen - 3) + '...';
+            function clampWithToolTag(bodyText) {
+                if (!toolTag || maxLen < toolTag.length + 1) {
+                    return bodyText.slice(0, maxLen);
                 }
-                return fallbackSummary;
+                var budget = maxLen - toolTag.length;
+                if (bodyText.length <= budget) {
+                    return bodyText + toolTag;
+                }
+                if (budget <= 3) {
+                    return toolTag.slice(0, maxLen);
+                }
+                return bodyText.slice(0, budget - 3).replace(/\s+$/, '') + '...' + toolTag;
             }
 
-            var prefix = 'श्रेणियाँ (' + added.length + ') जोड़ी गईं ' + sources.join(', ') + ' विकिपीडिया से: ';
-            var links = added.map(function (c) {
-                var norm = normalizeNewCategoryTitle(c) || c;
-                return '[[' + norm + ']]';
-            });
+            if (links.length === 0) {
+                var fallbackBody = extras.length > 0 ? extras.join('; ') : 'श्रेणी समन्वयन अद्यतन';
+                return clampWithToolTag(fallbackBody);
+            }
 
-            var fullSummary = prefix + links.join(', ') + extraSuffix;
+            var sourceClause = formatSourceWikiClause(sourceWikiNames);
+            var countVerb = links.length === 1 ? '1 श्रेणी जोड़ी गई' : (links.length + ' श्रेणियाँ जोड़ी गईं');
+            var baseAction = (sourceClause ? (sourceClause + ' ') : '') + countVerb;
+            var prefix = baseAction + ': ';
+
+            var fullSummary = prefix + links.join(', ') + extraPart + toolTag;
             if (fullSummary.length <= maxLen) {
                 return fullSummary;
             }
 
-            // Truncate cleanly between complete [[...]] tokens without ever splitting a [[...]]
-            var ellipsisSuffix = '... आदि' + extraSuffix;
-            if (prefix.length + ellipsisSuffix.length > maxLen) {
-                ellipsisSuffix = '... आदि';
-                if (prefix.length + ellipsisSuffix.length > maxLen) {
-                    return (prefix.trim()).slice(0, maxLen);
+            // Fit complete [[:...]] links backward without ever splitting a link or dropping toolTag
+            var suffixVariants = extraPart ? [extraPart, ''] : [''];
+            for (var sv = 0; sv < suffixVariants.length; sv++) {
+                var activeExtra = suffixVariants[sv];
+                for (var k = links.length - 1; k >= 1; k--) {
+                    var omitted = links.length - k;
+                    var overflow = '... आदि (+' + omitted + ' अन्य)';
+                    var candidate = prefix + links.slice(0, k).join(', ') + overflow + activeExtra + toolTag;
+                    if (candidate.length <= maxLen) {
+                        return candidate;
+                    }
                 }
             }
 
-            var packed = '';
-            for (var i = 0; i < links.length; i++) {
-                var candidate = packed ? (packed + ', ' + links[i]) : links[i];
-                if (prefix.length + candidate.length + ellipsisSuffix.length <= maxLen) {
-                    packed = candidate;
-                } else {
-                    break;
+            // If even 1 link + overflow exceeds maxLen, fall back safely to count-only action + toolTag
+            for (var cv = 0; cv < suffixVariants.length; cv++) {
+                var countOnly = baseAction + suffixVariants[cv] + toolTag;
+                if (countOnly.length <= maxLen) {
+                    return countOnly;
                 }
             }
-
-            if (!packed) {
-                return (prefix.replace(/:\s*$/, '') + extraSuffix).slice(0, maxLen);
-            }
-
-            return prefix + packed + ellipsisSuffix;
+            return clampWithToolTag(baseAction);
         }
 
         function computeLineDiff(oldText, newText) {
@@ -2768,11 +2825,12 @@
 
             function buildCreateCategoryPayload(hiCatTitle, wikitext, summary) {
                 var normTitle = categoryFilter.normalizeCategoryTitle(hiCatTitle);
+                var toolTag = config.TOOL_SUMMARY_TAG || '';
                 return {
                     action: 'edit',
                     title: normTitle,
                     text: typeof wikitext === 'string' ? wikitext : '',
-                    summary: summary || 'नई हिंदी श्रेणी निर्मित',
+                    summary: summary || ('नई हिंदी श्रेणी निर्मित' + toolTag),
                     createonly: true,
                     assert: 'user',
                     maxlag: defaultMaxlag
@@ -2787,12 +2845,14 @@
             }
 
             function buildAddSitelinkPayload(qid, site, title, summary) {
+                var normTitle = categoryFilter.normalizeCategoryTitle(title);
+                var toolTag = config.TOOL_SUMMARY_TAG || '';
                 return {
                     action: 'wbsetsitelink',
                     id: qid,
                     linksite: site || 'hiwiki',
-                    linktitle: categoryFilter.normalizeCategoryTitle(title),
-                    summary: summary || 'hiwiki श्रेणी कड़ी जोड़ी गई',
+                    linktitle: normTitle,
+                    summary: summary || ('[[:' + normTitle + ']] की ' + (site || 'hiwiki') + ' श्रेणी कड़ी जोड़ी गई' + toolTag),
                     assert: 'user',
                     maxlag: defaultMaxlag
                 };
@@ -2842,10 +2902,11 @@
                     ? ignoreList.map(function (x) { return String(x || '').trim(); }).filter(Boolean)
                     : [];
                 var jsonText = JSON.stringify(cleaned, null, 2);
+                var toolTag = config.TOOL_SUMMARY_TAG || '';
                 return await editPage({
                     title: pageTitle,
                     text: jsonText,
-                    summary: 'CatSync कस्टम अनदेखी सूची अद्यतन (' + cleaned.length + ' प्रविष्टियाँ)',
+                    summary: 'कस्टम अनदेखी सूची अद्यतन (' + cleaned.length + ' प्रविष्टियाँ)' + toolTag,
                     minor: false
                 });
             }
@@ -3657,6 +3718,7 @@
                 return {
                     wikitext: workText,
                     added: insertRes.added,
+                    defaultSortAdded: insertRes.defaultSortAdded || null,
                     warnings: insertRes.warnings,
                     reusedNoinclude: insertRes.reusedNoinclude,
                     docSubpageRecommended: insertRes.docSubpageRecommended,
@@ -4163,7 +4225,8 @@
                 var diffLines = wikitextMod.computeLineDiff(pageData.wikitext, preview.wikitext);
                 var editSummary = wikitextMod.buildEditSummary(preview.added, usedWikiNames, {
                     removedTemplates: preview.removedTemplates,
-                    healthFixes: preview.appliedHealth
+                    healthFixes: preview.appliedHealth,
+                    defaultSort: preview.defaultSortAdded
                 });
 
                 return {
@@ -4233,7 +4296,8 @@
 
                 var summary = wikitextMod.buildEditSummary(preview.added, sourceNames, {
                     removedTemplates: preview.removedTemplates,
-                    healthFixes: preview.appliedHealth
+                    healthFixes: preview.appliedHealth,
+                    defaultSort: preview.defaultSortAdded
                 });
 
                 return await apiClient.editPage({
@@ -5071,6 +5135,8 @@
                 }
 
                 var nextText = workingText;
+                var effectiveAdded = selectedCats;
+                var effectiveDefaultSort = defaultSortVal || null;
                 if (selectedCats.length > 0 || defaultSortVal) {
                     if (typeof wikitextMod.insertCategoriesMosOrder === 'function') {
                         var insRes = wikitextMod.insertCategoriesMosOrder(workingText, selectedCats, {
@@ -5078,6 +5144,12 @@
                             defaultSort: defaultSortVal || null
                         });
                         nextText = insRes.wikitext;
+                        if (Array.isArray(insRes.added)) {
+                            effectiveAdded = insRes.added;
+                        }
+                        if (insRes.defaultSortAdded !== undefined) {
+                            effectiveDefaultSort = insRes.defaultSortAdded;
+                        }
                     } else {
                         var catLines = selectedCats.map(function (c) { return '[[' + c + ']]'; }).join('\n');
                         nextText = workingText ? (workingText + '\n' + catLines) : catLines;
@@ -5086,12 +5158,15 @@
 
                 var summary = '';
                 if (typeof wikitextMod.buildEditSummary === 'function') {
-                    summary = wikitextMod.buildEditSummary(selectedCats, selectedWikis, {
+                    summary = wikitextMod.buildEditSummary(effectiveAdded, selectedWikis, {
                         removedTemplates: removedTemplates,
-                        healthFixes: healthFixesApplied
+                        healthFixes: healthFixesApplied,
+                        defaultSort: effectiveDefaultSort
                     });
                 } else {
-                    summary = 'श्रेणियाँ (' + selectedCats.length + ') जोड़ी गईं ' + (selectedWikis.join(', ') || 'विकिपीडिया') + ' से';
+                    var countLabel = effectiveAdded.length === 1 ? '1 श्रेणी जोड़ी गई' : (effectiveAdded.length + ' श्रेणियाँ जोड़ी गईं');
+                    var srcText = selectedWikis.length > 0 ? (selectedWikis.join(', ') + ' विकिपीडिया से ') : '';
+                    summary = srcText + countLabel + ' ([[सदस्य:विक्रम प्रताप/AutoWikiLinker.js|स्वचालित श्रेणी योजक]])';
                 }
 
                 var diffLines = typeof wikitextMod.computeLineDiff === 'function'
@@ -5333,6 +5408,7 @@
             var win = d.window || (typeof window !== 'undefined' ? window : null);
             var doc = d.document || (typeof document !== 'undefined' ? document : null);
             var nav = d.navigator || (win && win.navigator) || (typeof navigator !== 'undefined' ? navigator : null);
+            var configMod = d.config || {};
             var categoryFilter = d.categoryFilter || {};
             var healthAudit = d.healthAudit || {};
             var wikitextMod = d.wikitext || {};
@@ -5340,6 +5416,7 @@
             var sessionStore = d.sessionStore || null;
             var exporters = d.exporters || {};
             var onLog = typeof d.onLog === 'function' ? d.onLog : function () {};
+            var toolTag = configMod.TOOL_SUMMARY_TAG || ' ([[सदस्य:विक्रम प्रताप/AutoWikiLinker.js|स्वचालित श्रेणी योजक]])';
 
             var missingMap = Object.create(null);
             var currentHealthContext = null;
@@ -5556,11 +5633,20 @@
                     }
 
                     var btn = jQuery(this).prop('disabled', true);
+                    var foreignCat = (jQuery('#catsync-addcat-foreign').val() || '').trim();
+                    var createSummary = foreignCat
+                        ? ('विदेशी श्रेणी (' + foreignCat + ') के आधार पर नई हिंदी श्रेणी निर्मित' + toolTag)
+                        : ('नई हिंदी श्रेणी निर्मित' + toolTag);
                     try {
-                        await client.createCategory(hiCatTitle, wikitext, 'CatSync AddCategory द्वारा नई हिंदी श्रेणी निर्मित');
+                        await client.createCategory(hiCatTitle, wikitext, createSummary);
                         if (qid && typeof client.addWikidataSitelink === 'function') {
                             try {
-                                await client.addWikidataSitelink(qid, 'hiwiki', hiCatTitle, 'CatSync: hiwiki श्रेणी कड़ी जोड़ी गई');
+                                await client.addWikidataSitelink(
+                                    qid,
+                                    'hiwiki',
+                                    hiCatTitle,
+                                    '[[:' + hiCatTitle + ']] की hiwiki श्रेणी कड़ी जोड़ी गई' + toolTag
+                                );
                                 statusEl.css('color', '#14866d').text('श्रेणी "' + hiCatTitle + '" बनाई गई और Wikidata (' + qid + ') से जोड़ी गई।');
                                 notify('नई श्रेणी निर्मित एवं Wikidata से संबद्ध: ' + hiCatTitle, 'success');
                                 onLog('AddCategory: ' + hiCatTitle + ' निर्मित एवं ' + qid + ' से संबद्ध।', '#14866d');
@@ -5682,12 +5768,18 @@
                     var targetTitle = currentHealthContext.canonicalTitle || currentHealthContext.title;
                     var btn = jQuery(this).prop('disabled', true);
                     try {
+                        var fixesList = Array.isArray(audit.appliedFixes) && audit.appliedFixes.length > 0
+                            ? audit.appliedFixes
+                            : new Array(audit.fixableCount || 1).fill('श्रेणी सुधार');
+                        var healthSummary = typeof wikitextMod.buildEditSummary === 'function'
+                            ? wikitextMod.buildEditSummary([], [], { healthFixes: fixesList })
+                            : ('श्रेणी स्वास्थ्य सुधार (' + audit.fixableCount + ' विसंगतियाँ ठीक की गईं)' + toolTag);
                         await client.editPage({
                             title: targetTitle,
                             text: audit.proposedWikitext,
                             basetimestamp: currentHealthContext.basetimestamp,
                             starttimestamp: currentHealthContext.starttimestamp,
-                            summary: 'श्रेणी स्वास्थ्य सुधार (' + audit.fixableCount + ' विसंगतियाँ ठीक की गईं)',
+                            summary: healthSummary,
                             minor: false
                         });
                         notify('पृष्ठ "' + targetTitle + '" पर श्रेणी स्वास्थ्य सुधार सहेजे गए।', 'success');
@@ -6169,6 +6261,7 @@
                 window: win,
                 document: doc,
                 navigator: nav,
+                config: config,
                 categoryFilter: categoryFilter,
                 healthAudit: healthAudit,
                 wikitext: wikitextMod,

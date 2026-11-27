@@ -1,14 +1,16 @@
 'use strict';
 
 var SCRIPT_VERSION = '6.0.0';
-var USER_AGENT = 'AutoCategorySync/6.0 (hi.wikipedia.org; Special:BlankPage/CatSync)';
+var SCRIPT_PAGE = 'सदस्य:विक्रम प्रताप/AutoWikiLinker.js';
+var TOOL_SUMMARY_TAG = ' ([[' + SCRIPT_PAGE + '|स्वचालित श्रेणी योजक]])';
+var USER_AGENT = 'AutoCategorySync/6.0 (hi.wikipedia.org; ' + SCRIPT_PAGE + ')';
 var MAX_EDIT_SUMMARY_LENGTH = 500;
 var DEFAULT_MAXLAG = 5;
 var BATCH_SIZE = 50;
 var DEFAULT_DELAY_SEC = 3;
 
 var PRIMARY_WIKI_SOURCES = [
-    { site: 'enwiki', code: 'en', name: 'अंग्रेजी', host: 'https://en.wikipedia.org', defaultEnabled: true },
+    { site: 'enwiki', code: 'en', name: 'अंग्रेज़ी', host: 'https://en.wikipedia.org', defaultEnabled: true },
     { site: 'dewiki', code: 'de', name: 'जर्मन', host: 'https://de.wikipedia.org', defaultEnabled: true },
     { site: 'frwiki', code: 'fr', name: 'फ़्रांसीसी', host: 'https://fr.wikipedia.org', defaultEnabled: true },
     { site: 'eswiki', code: 'es', name: 'स्पेनिश', host: 'https://es.wikipedia.org', defaultEnabled: true },
@@ -97,6 +99,8 @@ var USER_IGNORE_PAGE_SUFFIX = '/CatSync-ignore.json';
 /* @catsync-exports-start */
 module.exports = {
     SCRIPT_VERSION: SCRIPT_VERSION,
+    SCRIPT_PAGE: SCRIPT_PAGE,
+    TOOL_SUMMARY_TAG: TOOL_SUMMARY_TAG,
     USER_AGENT: USER_AGENT,
     MAX_EDIT_SUMMARY_LENGTH: MAX_EDIT_SUMMARY_LENGTH,
     DEFAULT_MAXLAG: DEFAULT_MAXLAG,

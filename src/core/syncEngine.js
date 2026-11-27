@@ -101,6 +101,7 @@ function createSyncEngine(deps) {
         return {
             wikitext: workText,
             added: insertRes.added,
+            defaultSortAdded: insertRes.defaultSortAdded || null,
             warnings: insertRes.warnings,
             reusedNoinclude: insertRes.reusedNoinclude,
             docSubpageRecommended: insertRes.docSubpageRecommended,
@@ -607,7 +608,8 @@ function createSyncEngine(deps) {
         var diffLines = wikitextMod.computeLineDiff(pageData.wikitext, preview.wikitext);
         var editSummary = wikitextMod.buildEditSummary(preview.added, usedWikiNames, {
             removedTemplates: preview.removedTemplates,
-            healthFixes: preview.appliedHealth
+            healthFixes: preview.appliedHealth,
+            defaultSort: preview.defaultSortAdded
         });
 
         return {
@@ -677,7 +679,8 @@ function createSyncEngine(deps) {
 
         var summary = wikitextMod.buildEditSummary(preview.added, sourceNames, {
             removedTemplates: preview.removedTemplates,
-            healthFixes: preview.appliedHealth
+            healthFixes: preview.appliedHealth,
+            defaultSort: preview.defaultSortAdded
         });
 
         return await apiClient.editPage({

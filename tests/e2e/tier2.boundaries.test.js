@@ -52,15 +52,16 @@ describe('Tier 2 — Boundary & Corner Cases', function () {
                 manyCats.push('श्रेणी:भारत के ऐतिहासिक एवं सांस्कृतिक विषय संख्या ' + i + ' परीक्षण');
             }
 
-            var summary = wt.buildEditSummary(manyCats, ['अंग्रेजी', 'जर्मन']);
+            var summary = wt.buildEditSummary(manyCats, ['अंग्रेज़ी', 'जर्मन']);
             assert.ok(summary.length <= 500, 'Summary length ' + summary.length + ' exceeds 500');
-            assert.ok(summary.indexOf('श्रेणियाँ (30) जोड़ी गईं') === 0, 'Must use proper Hindi grammar');
+            assert.ok(summary.indexOf('अंग्रेज़ी व जर्मन विकिपीडिया से 30 श्रेणियाँ जोड़ी गईं: [[:') === 0, 'Must use logical Hindi grammar and source attribution');
+            assert.ok(summary.indexOf('([[सदस्य:विक्रम प्रताप/AutoWikiLinker.js|स्वचालित श्रेणी योजक]])') !== -1, 'Must credit AutoWikiLinker.js script page');
 
             // Balanced [[ and ]] check: no half-truncated wikilink
             var openLinks = (summary.match(/\[\[/g) || []).length;
             var closeLinks = (summary.match(/\]\]/g) || []).length;
             assert.equal(openLinks, closeLinks, 'Truncated summary must not split [[...]] tokens');
-            assert.ok(openLinks >= 1);
+            assert.ok(openLinks >= 2);
         } finally {
             env.cleanup();
         }

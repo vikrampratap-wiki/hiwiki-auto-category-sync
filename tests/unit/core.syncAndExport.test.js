@@ -133,7 +133,8 @@ test('syncEngine.saveAnalyzedPage respects userSelection, removes {{श्रे
     assert.equal(editCall.params.assert, 'user');
     assert.equal(editCall.params.basetimestamp, '2026-11-21T08:00:00Z');
     assert.equal(editCall.params.minor, undefined);
-    assert.ok(editCall.params.summary.startsWith('श्रेणियाँ (1) जोड़ी गईं'));
+    assert.ok(editCall.params.summary.indexOf('अंग्रेज़ी विकिपीडिया से 1 श्रेणी जोड़ी गई: [[:श्रेणी:1857 का भारतीय विद्रोह]]') === 0);
+    assert.ok(editCall.params.summary.indexOf('[[सदस्य:विक्रम प्रताप/AutoWikiLinker.js|स्वचालित श्रेणी योजक]]') !== -1);
 });
 
 test('syncEngine.runBatch enforces rate-limit sleep across ALL pages including skipped/blocked and respects Zero Auto-Save', async function () {

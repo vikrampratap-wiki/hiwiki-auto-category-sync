@@ -159,19 +159,38 @@ test('removeMaintenanceTemplates and applyHealthFixes safely clean wikitext', fu
     assert.equal((fixRes.wikitext.match(/\[\[श्रेणी:वैध श्रेणी\]\]/g) || []).length, 1);
 });
 
-test('buildEditSummary uses proper Hindi grammar and truncates <= 500 chars without splitting [[...]]', function () {
+test('buildEditSummary uses proper Hindi grammar, [[:श्रेणी:...]] links, script page link, DEFAULTSORT, and truncates <= 500 chars cleanly', function () {
+    var singleSummary = wikitext.buildEditSummary(
+        ['श्रेणी:1857 का भारतीय विद्रोह'],
+        ['अंग्रेज़ी'],
+        { removedTemplates: ['श्रेणीहीन'], defaultSort: '१८५७ का विद्रोह' }
+    );
+    assert.equal(
+        singleSummary,
+        'अंग्रेज़ी विकिपीडिया से 1 श्रेणी जोड़ी गई: [[:श्रेणी:1857 का भारतीय विद्रोह]]; DEFAULTSORT जोड़ा (१८५७ का विद्रोह); साँचा {{श्रेणीहीन}} हटाया ([[सदस्य:विक्रम प्रताप/AutoWikiLinker.js|स्वचालित श्रेणी योजक]])'
+    );
+
+    var noCatSummary = wikitext.buildEditSummary([], [], {
+        defaultSort: 'भारत',
+        healthFixes: ['fix1']
+    });
+    assert.equal(
+        noCatSummary,
+        'DEFAULTSORT जोड़ा (भारत); श्रेणी स्वास्थ्य सुधार (1) ([[सदस्य:विक्रम प्रताप/AutoWikiLinker.js|स्वचालित श्रेणी योजक]])'
+    );
+
     var cats = [];
     for (var i = 1; i <= 25; i++) {
         cats.push('श्रेणी:बहुत लंबा भारतीय श्रेणी नाम क्रमांक ' + i);
     }
-    var summary = wikitext.buildEditSummary(cats, ['अंग्रेजी', 'जर्मन']);
-    assert.ok(summary.startsWith('श्रेणियाँ (25) जोड़ी गईं अंग्रेजी, जर्मन विकिपीडिया से: '));
+    var summary = wikitext.buildEditSummary(cats, ['अंग्रेज़ी', 'जर्मन']);
+    assert.ok(summary.startsWith('अंग्रेज़ी व जर्मन विकिपीडिया से 25 श्रेणियाँ जोड़ी गईं: [[:'));
     assert.ok(summary.length <= 500, 'Summary length ' + summary.length + ' exceeded 500');
     // Ensure balanced [[ and ]]
     var openCount = (summary.match(/\[\[/g) || []).length;
     var closeCount = (summary.match(/\]\]/g) || []).length;
     assert.equal(openCount, closeCount);
-    assert.ok(summary.endsWith('... आदि'));
+    assert.match(summary, /\.\.\. आदि \(\+\d+ अन्य\) \(\[\[सदस्य:विक्रम प्रताप\/AutoWikiLinker\.js\|स्वचालित श्रेणी योजक\]\]\)$/);
 });
 
 test('computeLineDiff produces accurate line-by-line equal/add/remove entries', function () {

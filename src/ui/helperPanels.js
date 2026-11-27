@@ -8,6 +8,7 @@ function createHelperPanels(jQuery, mw, deps) {
     var win = d.window || (typeof window !== 'undefined' ? window : null);
     var doc = d.document || (typeof document !== 'undefined' ? document : null);
     var nav = d.navigator || (win && win.navigator) || (typeof navigator !== 'undefined' ? navigator : null);
+    var configMod = d.config || {};
     var categoryFilter = d.categoryFilter || {};
     var healthAudit = d.healthAudit || {};
     var wikitextMod = d.wikitext || {};
@@ -15,6 +16,7 @@ function createHelperPanels(jQuery, mw, deps) {
     var sessionStore = d.sessionStore || null;
     var exporters = d.exporters || {};
     var onLog = typeof d.onLog === 'function' ? d.onLog : function () {};
+    var toolTag = configMod.TOOL_SUMMARY_TAG || ' ([[सदस्य:विक्रम प्रताप/AutoWikiLinker.js|स्वचालित श्रेणी योजक]])';
 
     var missingMap = Object.create(null);
     var currentHealthContext = null;
@@ -231,11 +233,20 @@ function createHelperPanels(jQuery, mw, deps) {
             }
 
             var btn = jQuery(this).prop('disabled', true);
+            var foreignCat = (jQuery('#catsync-addcat-foreign').val() || '').trim();
+            var createSummary = foreignCat
+                ? ('विदेशी श्रेणी (' + foreignCat + ') के आधार पर नई हिंदी श्रेणी निर्मित' + toolTag)
+                : ('नई हिंदी श्रेणी निर्मित' + toolTag);
             try {
-                await client.createCategory(hiCatTitle, wikitext, 'CatSync AddCategory द्वारा नई हिंदी श्रेणी निर्मित');
+                await client.createCategory(hiCatTitle, wikitext, createSummary);
                 if (qid && typeof client.addWikidataSitelink === 'function') {
                     try {
-                        await client.addWikidataSitelink(qid, 'hiwiki', hiCatTitle, 'CatSync: hiwiki श्रेणी कड़ी जोड़ी गई');
+                        await client.addWikidataSitelink(
+                            qid,
+                            'hiwiki',
+                            hiCatTitle,
+                            '[[:' + hiCatTitle + ']] की hiwiki श्रेणी कड़ी जोड़ी गई' + toolTag
+                        );
                         statusEl.css('color', '#14866d').text('श्रेणी "' + hiCatTitle + '" बनाई गई और Wikidata (' + qid + ') से जोड़ी गई।');
                         notify('नई श्रेणी निर्मित एवं Wikidata से संबद्ध: ' + hiCatTitle, 'success');
                         onLog('AddCategory: ' + hiCatTitle + ' निर्मित एवं ' + qid + ' से संबद्ध।', '#14866d');
@@ -357,12 +368,18 @@ function createHelperPanels(jQuery, mw, deps) {
             var targetTitle = currentHealthContext.canonicalTitle || currentHealthContext.title;
             var btn = jQuery(this).prop('disabled', true);
             try {
+                var fixesList = Array.isArray(audit.appliedFixes) && audit.appliedFixes.length > 0
+                    ? audit.appliedFixes
+                    : new Array(audit.fixableCount || 1).fill('श्रेणी सुधार');
+                var healthSummary = typeof wikitextMod.buildEditSummary === 'function'
+                    ? wikitextMod.buildEditSummary([], [], { healthFixes: fixesList })
+                    : ('श्रेणी स्वास्थ्य सुधार (' + audit.fixableCount + ' विसंगतियाँ ठीक की गईं)' + toolTag);
                 await client.editPage({
                     title: targetTitle,
                     text: audit.proposedWikitext,
                     basetimestamp: currentHealthContext.basetimestamp,
                     starttimestamp: currentHealthContext.starttimestamp,
-                    summary: 'श्रेणी स्वास्थ्य सुधार (' + audit.fixableCount + ' विसंगतियाँ ठीक की गईं)',
+                    summary: healthSummary,
                     minor: false
                 });
                 notify('पृष्ठ "' + targetTitle + '" पर श्रेणी स्वास्थ्य सुधार सहेजे गए।', 'success');

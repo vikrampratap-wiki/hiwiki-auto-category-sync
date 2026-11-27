@@ -1100,11 +1100,12 @@ function createApiClient(options) {
 
     function buildCreateCategoryPayload(hiCatTitle, wikitext, summary) {
         var normTitle = categoryFilter.normalizeCategoryTitle(hiCatTitle);
+        var toolTag = config.TOOL_SUMMARY_TAG || '';
         return {
             action: 'edit',
             title: normTitle,
             text: typeof wikitext === 'string' ? wikitext : '',
-            summary: summary || 'नई हिंदी श्रेणी निर्मित',
+            summary: summary || ('नई हिंदी श्रेणी निर्मित' + toolTag),
             createonly: true,
             assert: 'user',
             maxlag: defaultMaxlag
@@ -1119,12 +1120,14 @@ function createApiClient(options) {
     }
 
     function buildAddSitelinkPayload(qid, site, title, summary) {
+        var normTitle = categoryFilter.normalizeCategoryTitle(title);
+        var toolTag = config.TOOL_SUMMARY_TAG || '';
         return {
             action: 'wbsetsitelink',
             id: qid,
             linksite: site || 'hiwiki',
-            linktitle: categoryFilter.normalizeCategoryTitle(title),
-            summary: summary || 'hiwiki श्रेणी कड़ी जोड़ी गई',
+            linktitle: normTitle,
+            summary: summary || ('[[:' + normTitle + ']] की ' + (site || 'hiwiki') + ' श्रेणी कड़ी जोड़ी गई' + toolTag),
             assert: 'user',
             maxlag: defaultMaxlag
         };
@@ -1174,10 +1177,11 @@ function createApiClient(options) {
             ? ignoreList.map(function (x) { return String(x || '').trim(); }).filter(Boolean)
             : [];
         var jsonText = JSON.stringify(cleaned, null, 2);
+        var toolTag = config.TOOL_SUMMARY_TAG || '';
         return await editPage({
             title: pageTitle,
             text: jsonText,
-            summary: 'CatSync कस्टम अनदेखी सूची अद्यतन (' + cleaned.length + ' प्रविष्टियाँ)',
+            summary: 'कस्टम अनदेखी सूची अद्यतन (' + cleaned.length + ' प्रविष्टियाँ)' + toolTag,
             minor: false
         });
     }

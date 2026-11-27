@@ -159,9 +159,13 @@ test('apiClient builds and executes AddCategory, wbsetsitelink, and user ignore 
     var createRes = await client.createCategory('2024 ग्रीष्मकालीन पैरालिंपिक', '[[श्रेणी:पैरालिंपिक]]', 'नई श्रेणी');
     assert.equal(createRes.result, 'Success');
 
+    var defaultCreatePayload = client.buildCreateCategoryPayload('2024 ग्रीष्मकालीन पैरालिंपिक', '[[श्रेणी:पैरालिंपिक]]');
+    assert.ok(defaultCreatePayload.summary.indexOf('[[सदस्य:विक्रम प्रताप/AutoWikiLinker.js|स्वचालित श्रेणी योजक]]') !== -1);
+
     var linkPayload = client.buildAddSitelinkPayload('Q7000010', 'hiwiki', 'श्रेणी:2024 ग्रीष्मकालीन पैरालिंपिक');
     assert.equal(linkPayload.action, 'wbsetsitelink');
     assert.equal(linkPayload.assert, 'user');
+    assert.ok(linkPayload.summary.indexOf('[[सदस्य:विक्रम प्रताप/AutoWikiLinker.js|स्वचालित श्रेणी योजक]]') !== -1);
     var linkRes = await client.addWikidataSitelink('Q7000010', 'hiwiki', 'श्रेणी:2024 ग्रीष्मकालीन पैरालिंपिक');
     assert.equal(linkRes.success, 1);
 
