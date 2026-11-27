@@ -1,0 +1,17 @@
+{
+  "name": "hiwiki-auto-category-sync",
+  "version": "6.0.0",
+  "description": "Hindi Wikipedia Auto Category Sync user script (Special:BlankPage/CatSync)",
+  "private": true,
+  "main": "src/index.js",
+  "scripts": {
+    "build": "node build.js",
+    "test": "node --test tests/unit/*.test.js tests/e2e/*.test.js",
+    "test:unit": "node --test tests/unit/*.test.js",
+    "test:e2e": "node --test tests/e2e/*.test.js"
+  },
+  "devDependencies": {
+    "jquery": "^3.8.0",
+    "jsdom": "^31.0.1"
+  }
+}
